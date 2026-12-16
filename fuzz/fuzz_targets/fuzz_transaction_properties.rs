@@ -6,15 +6,39 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use common::transaction::LeeTransaction;
-use fuzz_props::arbitrary_types::ArbPrivateKey;
-use fuzz_props::generators::{arb_fuzz_native_transfer, arbitrary_fuzz_state};
+use fuzz_props::arbitrary_types::ArbPublicAccountSecret;
+use fuzz_props::generators::{arb_fuzz_native_transfer, arbitrary_fuzz_state, signer_account_ids};
+use fuzz_props::invariants::native_balance;
 use nssa::{
-    AccountId, PrivateKey, ProgramShardSelector, PublicKey, ValidatedStateDiff,
-    public_transaction::{Message, WitnessSet},
-    PublicTransaction,
+    AccountId, Actor, PublicTransaction, ValidatedStateDiff,
+    native_token::{Message as NativeMessage, NATIVE_TOKEN_PROGRAM_ID, decode_balance},
+    public_transaction::Message,
+    test_utils::{TestSigner, signed_by, signer_nonces, witness_for},
 };
 use nssa_core::account::Nonce;
-use nssa_core::native_token::{Instruction, NATIVE_TOKEN_PROGRAM_ID};
+
+/// A native transfer `from` → `to` signed by `signers`, each at nonce 0.
+fn transfer(
+    from: AccountId,
+    to: AccountId,
+    amount: u128,
+    signers: &[&TestSigner],
+) -> PublicTransaction {
+    let nonces = signer_nonces(signers, vec![Nonce(0); signers.len()]);
+    let actors = signed_by(
+        [from, to].map(Actor::native_balance),
+        nonces.keys().copied(),
+    );
+    let message = Message::try_new(
+        Actor::native_balance(from),
+        actors,
+        nonces,
+        NativeMessage::Transfer { to, amount },
+    )
+    .expect("a native message serialises");
+    let witness_set = witness_for(&message, signers);
+    PublicTransaction::new(message, witness_set)
+}
 
 fuzz_props::fuzz_entry!(|data: &[u8]| {
     let mut u = Unstructured::new(data);
@@ -24,49 +48,28 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     // This ensures hash, signer_account_ids, into_raw_parts, and affected_accounts
     // are always tested, even when the fuzzer input is insufficient for arb generators.
     {
-        let key1 = PrivateKey::try_new([1_u8; 32]).expect("known-good key");
-        let key2 = PrivateKey::try_new([2_u8; 32]).expect("known-good key");
-        let pub1 = PublicKey::new_from_private_key(&key1);
-        let pub2 = PublicKey::new_from_private_key(&key2);
-        let addr1 = AccountId::from(&pub1);
-        let addr2 = AccountId::from(&pub2);
+        let (signer1, signer2) = (TestSigner::new(1), TestSigner::new(2));
+        let (addr1, addr2) = (signer1.account_id(), signer2.account_id());
+        let pub_tx = transfer(addr1, addr2, 1337, &[&signer1, &signer2]);
 
-        let nonces = vec![Nonce::from(0_u128), Nonce::from(0_u128)];
-        let message = Message::try_new(
-            NATIVE_TOKEN_PROGRAM_ID,
-            vec![
-                ProgramShardSelector::native_balance(addr1),
-                ProgramShardSelector::native_balance(addr2),
-            ],
-            nonces,
-            Instruction::Transfer { amount: 1337 },
-        )
-        .expect("known-good message");
-
-        let ws = WitnessSet::for_message(&message, &[&key1, &key2]);
-        let pub_tx = PublicTransaction::new(message, ws);
-
-        // ── INVARIANT [SignerIdsNonEmpty] ─────────────────────────────────────
-        // A transaction signed by 2 keys must expose 2 signer (key, sig) pairs.
-        // `signer_account_ids` is pub(crate); we verify via the public witness_set API.
-        let ws_pairs = pub_tx.witness_set().signatures_and_public_keys();
+        // ── INVARIANT [WitnessEntryPerSigner] ─────────────────────────────────
+        // A transaction signed by 2 accounts must expose 2 witness entries.
+        let entries = pub_tx.witness_set().entries();
         assert_eq!(
-            ws_pairs.len(),
+            entries.len(),
             2,
-            "INVARIANT VIOLATION [SignerIdsNonEmpty]: \
-             witness_set signatures_and_public_keys must have 2 entries",
+            "INVARIANT VIOLATION [WitnessEntryPerSigner]: \
+             witness_set entries must have 2 entries",
         );
 
         // ── INVARIANT [IntoRawPartsCount] ─────────────────────────────────────
-        // `into_raw_parts` must return the same number of pairs as the witness set.
+        // `into_raw_parts` must return the witness set's entries.
         // Catches the mutation that returns `vec![]`.
-        let ws2 = WitnessSet::for_message(pub_tx.message(), &[&key1, &key2]);
-        let parts = ws2.into_raw_parts();
         assert_eq!(
-            parts.len(),
-            2,
+            pub_tx.witness_set().clone().into_raw_parts(),
+            entries,
             "INVARIANT VIOLATION [IntoRawPartsCount]: \
-             WitnessSet::into_raw_parts must return 2 pairs for a 2-key witness set",
+             WitnessSet::into_raw_parts must return the witness set's entries",
         );
 
         // ── INVARIANT [AffectedAccountsContainSigners] ───────────────────────
@@ -120,56 +123,31 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     }
 
     // ── INVARIANT [SignerOnlyAccountInAffected] ───────────────────────────────
-    // Build a transaction signed by a key whose AccountId is NOT among
-    // `message.shard_selectors`.  Then `affected_public_account_ids` can only contain
-    // the signer's AccountId via `signer_account_ids()` — it is absent from the
-    // message's selector list.  This directly catches the `signer_account_ids`
+    // Build a transaction signed by an account with NO declared actor.  Then
+    // `affected_public_account_ids` can only contain the signer's AccountId via
+    // `signer_account_ids()`.  This directly catches the `signer_account_ids`
     // mutations (`→ vec![]` / `→ vec![Default::default()]`) on PublicTransaction,
-    // which the earlier checks miss because there the signer also appears in
-    // `message.shard_selectors`.
+    // which the earlier checks miss because there the signer is also a declared account.
     {
-        // Signer key — its AccountId must NOT appear in the message's shard selectors.
-        let signer_key = PrivateKey::try_new([9_u8; 32]).expect("known-good key");
-        let signer_pub = PublicKey::new_from_private_key(&signer_key);
-        let signer_addr = AccountId::from(&signer_pub);
-
-        // Two unrelated account IDs for the message (deterministic, not derived
-        // from the signer key).
+        let signer = TestSigner::new(9);
+        // Two unrelated account IDs (deterministic, not derived from the signer's secret).
         let other1 = AccountId::new([0xA1_u8; 32]);
         let other2 = AccountId::new([0xA2_u8; 32]);
 
-        // Guard: ensure the signer is genuinely not one of the message accounts.
-        if signer_addr != other1 && signer_addr != other2 {
-            let nonces = vec![Nonce::from(0_u128)];
-            if let Ok(msg) = Message::try_new(
-                NATIVE_TOKEN_PROGRAM_ID,
-                vec![
-                    ProgramShardSelector::native_balance(other1),
-                    ProgramShardSelector::native_balance(other2),
-                ],
-                nonces,
-                Instruction::Transfer { amount: 7 },
-            ) {
-                let ws = WitnessSet::for_message(&msg, &[&signer_key]);
-                let pt = PublicTransaction::new(msg, ws);
-
-                let affected = pt.affected_public_account_ids();
-                assert!(
-                    affected.contains(&signer_addr),
-                    "INVARIANT VIOLATION [SignerOnlyAccountInAffected]: \
-                     affected_public_account_ids must include the signer {:?} even when it \
-                     is absent from message.shard_selectors — signer_account_ids() must not \
-                     return an empty (or defaulted) vec",
-                    signer_addr,
-                );
-            }
-        }
+        let affected = transfer(other1, other2, 7, &[&signer]).affected_public_account_ids();
+        assert!(
+            affected.contains(&signer.account_id()),
+            "INVARIANT VIOLATION [SignerOnlyAccountInAffected]: \
+             affected_public_account_ids must include the signer {:?} even when the message \
+             declares no actor of it — signer_account_ids() must not return an empty (or \
+             defaulted) vec",
+            signer.account_id(),
+        );
     }
 
     // ── Part 2: Fuzz-driven state + valid native transfer ─────────────────────
     // Generates a random state and a correctly-signed transfer.  When the transfer
-    // succeeds, verifies that `public_diff` is non-empty and contains the
-    // expected account changes.
+    // succeeds, verifies that `public_diff` contains the expected balance changes.
     {
         let fuzz_accs = match arbitrary_fuzz_state(&mut u) {
             Ok(accs) => accs,
@@ -194,84 +172,63 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
         };
 
         // For a public transaction with signers, affected_public_account_ids must
-        // include all signer account IDs.  Derive signers from the public witness API.
-        let signers: Vec<AccountId> = pub_tx
-            .witness_set()
-            .signatures_and_public_keys()
-            .iter()
-            .map(|(_, pk)| AccountId::from(pk))
-            .collect();
+        // include all signer account IDs.
         let affected = pub_tx.affected_public_account_ids();
-        for signer in &signers {
+        for signer in signer_account_ids(&checked) {
             assert!(
-                affected.contains(signer),
+                affected.contains(&signer),
                 "INVARIANT VIOLATION [AffectedAccountsContainSigners]: \
-                 affected_public_account_ids must include signer {:?}",
-                signer,
+                 affected_public_account_ids must include signer {signer:?}",
             );
         }
 
-        // When from_public_transaction succeeds, public_diff must be non-empty
-        // (at least the signer nonces are updated).
+        // When from_public_transaction succeeds, public_diff must move exactly the
+        // transferred amount from sender to recipient.  (The signer's nonce and key are not
+        // part of it: applying the diff updates those.)
         // Catches the mutation that returns `HashMap::new()`.
         if let Ok(diff) = ValidatedStateDiff::from_public_transaction(pub_tx, &state, 1, 0) {
-            let public_diff = diff.public_diff();
-
-            // The diff must contain at least the signer accounts (nonce updates):
-            for signer in &signers {
-                // Signers appear in diff because their nonces are updated.
-                // If public_diff() returns empty HashMap, this assert fires.
-                assert!(
-                    public_diff.contains_key(signer),
-                    "INVARIANT VIOLATION [PublicDiffNonEmptyOnSuccess]: \
-                     public_diff must contain signer account {:?} after successful validation \
-                     (nonce must have been updated)",
-                    signer,
-                );
+            let root = &pub_tx.message().execution.root;
+            let from = root.to.account_id;
+            let Ok(NativeMessage::Transfer { to, amount }) = borsh::from_slice(&root.message)
+            else {
+                panic!("arb_fuzz_native_transfer generates native transfers");
+            };
+            if from != to && amount != 0 {
+                for (id, expected) in [
+                    (from, native_balance(&state, from).checked_sub(amount)),
+                    (to, native_balance(&state, to).checked_add(amount)),
+                ] {
+                    let actual = diff.public_diff().get(&id).map(|account| {
+                        decode_balance(account.data.actor_state(NATIVE_TOKEN_PROGRAM_ID))
+                            .expect("a validated balance decodes")
+                    });
+                    assert!(
+                        expected.is_some() && actual == expected,
+                        "INVARIANT VIOLATION [PublicDiffReflectsTransfer]: \
+                         public_diff holds balance {actual:?} for account {id:?} after a \
+                         successful transfer of {amount}, expected {expected:?}",
+                    );
+                }
             }
         }
     }
 
     // ── Part 3: Fuzz-driven arbitrary keys for additional coverage ─────────────
-    {
-        if let Ok(key_wrap) = ArbPrivateKey::arbitrary(&mut u) {
-            let key = key_wrap.0;
-            let pubkey = PublicKey::new_from_private_key(&key);
-            let addr = AccountId::from(&pubkey);
+    if let Ok(secret) = ArbPublicAccountSecret::arbitrary(&mut u) {
+        let signer = TestSigner::from(&secret.0);
+        let addr = signer.account_id();
+        let pt = transfer(addr, addr, 42, &[&signer]);
 
-            let nonces = vec![Nonce::from(0_u128)];
-            if let Ok(msg) = Message::try_new(
-                NATIVE_TOKEN_PROGRAM_ID,
-                vec![ProgramShardSelector::native_balance(addr)],
-                nonces,
-                Instruction::Transfer { amount: 42 },
-            ) {
-                let ws = WitnessSet::for_message(&msg, &[&key]);
-                let pt = PublicTransaction::new(msg, ws);
-
-                // Single-signer checks via witness_set (signer_account_ids is pub(crate)):
-                let ws_pairs2 = pt.witness_set().signatures_and_public_keys();
-                assert_eq!(
-                    ws_pairs2.len(),
-                    1,
-                    "INVARIANT VIOLATION [SignerIdsNonEmpty]: 1-key witness set must have 1 pair",
-                );
-                let derived_addr = AccountId::from(&ws_pairs2[0].1);
-                assert_eq!(
-                    derived_addr,
-                    addr,
-                    "INVARIANT VIOLATION [SignerIdsDerivedFromKeys]: \
-                     derived signer address must match expected addr",
-                );
-
-                let ws2 = WitnessSet::for_message(pt.message(), &[&key]);
-                let parts = ws2.into_raw_parts();
-                assert_eq!(
-                    parts.len(),
-                    1,
-                    "INVARIANT VIOLATION [IntoRawPartsCount]: 1-signer witness set → 1 raw part",
-                );
-            }
-        }
+        assert_eq!(
+            pt.witness_set().entries().len(),
+            1,
+            "INVARIANT VIOLATION [WitnessEntryPerSigner]: 1-signer witness set must have 1 entry",
+        );
+        assert_eq!(
+            pt.affected_public_account_ids(),
+            vec![addr],
+            "INVARIANT VIOLATION [AffectedAccountsContainSigners]: \
+             a self-transfer affects exactly its signer",
+        );
     }
 });

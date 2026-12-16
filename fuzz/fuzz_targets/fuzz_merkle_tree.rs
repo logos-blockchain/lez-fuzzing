@@ -20,9 +20,12 @@
 //! Because the genesis commitment set has a fixed capacity of 32, a *small*
 //! number of commitments exercises the partial-fill regime (`depth <
 //! capacity_depth`, i.e. `root_index`'s else-branch), while a *large* number
-//! (> 31) forces one or more reallocations.  A single target therefore covers
+//! (> 30) forces one or more reallocations.  A single target therefore covers
 //! both regimes — the committed corpus carries a small partial-fill seed
 //! (`seed_partial6`) and a large reallocation seed (`seed_realloc40`).
+//!
+//! The commitments are inserted by a transaction with a synthesised proof (see
+//! `fuzz_props::genesis`), so this target requires `RISC0_DEV_MODE=1`.
 //!
 //! # Input format
 //!
@@ -40,18 +43,23 @@
 //!    check: it independently recomputes the root from the leaf + authentication
 //!    path and compares against the tree's reported root, catching arithmetic
 //!    bugs in `root_index`, `insert`, and the path-walk.
-//! 3. **IndicesSequential** — the genesis dummy commitment occupies index 0, so
-//!    `N` distinct user commitments must occupy exactly indices `1..=N`.  Catches
-//!    `insert -> 0` / `insert -> 1` return-value mutations.
+//! 3. **IndicesSequential** — genesis occupies the first two indices (the protocol's dummy
+//!    commitment and the immutable `system_upgrader` program's mirror), so `N` distinct user
+//!    commitments must occupy exactly the `N` indices after them.  Catches `insert -> 0` /
+//!    `insert -> 1` return-value mutations.
 //! 4. **NonMembershipNone** — a commitment that was never inserted has no proof.
 
 use std::collections::HashSet;
 
 use nssa_core::{
-    Commitment, Nullifier,
+    Commitment, DUMMY_COMMITMENT, Nullifier,
     account::{Account, AccountId},
     compute_digest_for_path,
 };
+
+/// Commitments genesis inserts itself: the dummy commitment and the mirror of the one immutable
+/// builtin program.
+const GENESIS_LEAVES: u64 = 2;
 
 fuzz_props::fuzz_entry!(|data: &[u8]| {
     // Reinterpret each 32-byte chunk as an AccountId; derive one commitment each.
@@ -64,8 +72,11 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
             continue; // skip duplicate account ids
         }
         let commitment = Commitment::new(&AccountId::new(bytes), &Account::default());
+        if commitment == DUMMY_COMMITMENT {
+            continue; // the all-zero id: genesis already holds this commitment
+        }
         // A distinct nullifier per pair (content is irrelevant to the merkle tree).
-        let nullifier = Nullifier::from_byte_array(bytes);
+        let nullifier = Nullifier::for_dummy(&bytes);
         pairs.push((commitment, nullifier));
     }
 
@@ -76,11 +87,11 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     // Keep the commitments so we can query their proofs after the state moves `pairs`.
     let commitments: Vec<Commitment> = pairs.iter().map(|(c, _)| c.clone()).collect();
 
-    // Genesis inserts DUMMY_COMMITMENT at index 0, then our commitments at 1..=N.
+    // Genesis fills the first `GENESIS_LEAVES` indices, then our commitments follow.
     let state = fuzz_props::genesis::genesis_state(&[], pairs);
     let digest = state.commitment_set_digest();
 
-    let mut indices: Vec<usize> = Vec::with_capacity(commitments.len());
+    let mut indices: Vec<u64> = Vec::with_capacity(commitments.len());
     for commitment in &commitments {
         // ── INVARIANT [ProofSome] ─────────────────────────────────────────────
         let proof = state.get_proof_for_commitment(commitment).expect(
@@ -93,8 +104,8 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
         // the tree's reported digest.  A bug in root_index / insert / the path
         // walk makes these disagree.
         assert_eq!(
-            compute_digest_for_path(commitment, &proof),
-            digest,
+            compute_digest_for_path(commitment, proof.0, &proof.1),
+            Ok(digest),
             "INVARIANT VIOLATION [ProofValid]: \
              membership proof for a commitment at index {} does not recompute to \
              commitment_set_digest()",
@@ -105,16 +116,15 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     }
 
     // ── INVARIANT [IndicesSequential] ─────────────────────────────────────────
-    // The dummy commitment holds index 0; our N distinct commitments must hold
-    // exactly indices 1..=N.
+    // Our N distinct commitments must hold exactly the N indices after genesis's own.
     indices.sort_unstable();
-    for (k, &idx) in indices.iter().enumerate() {
+    for (expected, &idx) in (GENESIS_LEAVES..).zip(&indices) {
         assert_eq!(
             idx,
-            k + 1,
+            expected,
             "INVARIANT VIOLATION [IndicesSequential]: \
-             inserted commitments must occupy sequential indices 1..=N (dummy at 0); \
-             got index {idx} at sorted position {k}",
+             inserted commitments must occupy sequential indices from {GENESIS_LEAVES}; \
+             got index {idx} instead of {expected}",
         );
     }
 

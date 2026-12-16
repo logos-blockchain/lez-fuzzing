@@ -13,7 +13,7 @@ inputs:
       r0vm version to install. MUST match the `risc0-zkvm` crate version — risc0 looks
       up r0vm by exact version via rzup, and checks major/minor server compatibility.
     required: false
-    default: "3.0.5"
+    default: "3.1.0"
 
 runs:
   using: composite

@@ -12,7 +12,7 @@
 //! In particular, `apply_state_diff` performs a two-step operation:
 //!
 //! 1. Write accounts from `public_diff` into state.
-//! 2. Increment nonces for every account in `signer_account_ids`.
+//! 2. Increment the nonce and rotate the signing key of every signer.
 //!
 //! A bug in nonce-increment logic (wrong account ID, off-by-one, missing increment, or
 //! double increment) would be caught.
@@ -22,7 +22,7 @@
 //! 1. **SplitPathEquivalence** — for every known account (genesis ∪ diff-declared),
 //!    calling `validate_on_state` followed by `apply_state_diff` must produce
 //!    exactly the same account state as calling `execute_check_on_state` directly.
-//!    This covers balance, nonce, data, and program_owner fields simultaneously.
+//!    This covers balance, nonce and data (every actor state, signing keys included).
 //!
 //! 2. **NonceIncrementCorrectness** — specifically for signer accounts, the nonce
 //!    after the split path (`validate + apply`) must equal the nonce after the
@@ -32,9 +32,10 @@
 
 use std::collections::HashSet;
 
-use arbitrary::{Arbitrary, Unstructured};
-use fuzz_props::arbitrary_types::ArbLeeTransaction;
-use fuzz_props::generators::{arbitrary_fuzz_state, signer_account_ids};
+use arbitrary::Unstructured;
+use fuzz_props::generators::{
+    arb_transfer_or_random_transaction, arbitrary_fuzz_state, signer_account_ids,
+};
 use fuzz_props::invariants::{NonceSnapshot, assert_nonce_increment_correctness};
 
 fuzz_props::fuzz_entry!(|data: &[u8]| {
@@ -51,9 +52,8 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
         .collect();
 
     // Generate and stateless-check a transaction.
-    let tx_raw = match ArbLeeTransaction::arbitrary(&mut u) {
-        Ok(w) => w.0,
-        Err(_) => return,
+    let Ok(tx_raw) = arb_transfer_or_random_transaction(&mut u, &fuzz_accs) else {
+        return;
     };
     let Ok(tx) = tx_raw.transaction_stateless_check() else {
         return;
@@ -86,7 +86,12 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
 
     // Apply the validated diff to a clone of the original state.
     let mut split_state = state.clone();
-    drop(split_state.apply_state_diff(diff));
+    if let Err(e) = split_state.apply_state_diff(diff) {
+        panic!(
+            "INVARIANT VIOLATION [SplitPathEquivalence]: a diff just validated against this \
+             very state was refused by apply_state_diff: {e:?}"
+        );
+    }
 
     // ── Standalone invariant: NonceIncrementCorrectness (split path) ──────────
     // Asserts that every signer account's nonce was incremented by exactly one,
@@ -105,11 +110,13 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     };
 
     // ── Invariant 1: SplitPathEquivalence ────────────────────────────────────
-    // Collect all account IDs we know about: genesis accounts ∪ diff-declared.
+    // Collect all account IDs we know about: genesis accounts ∪ signers ∪
+    // diff-declared.
     let all_known_ids: HashSet<nssa::AccountId> = init_accs
         .iter()
         .map(|&(id, _)| id)
-        .chain(diff_account_ids.into_iter())
+        .chain(signer_ids.iter().copied())
+        .chain(diff_account_ids)
         .collect();
 
     for acc_id in &all_known_ids {

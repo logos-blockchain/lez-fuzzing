@@ -1,77 +1,69 @@
 #![cfg_attr(feature = "fuzzer-libfuzzer", no_main)]
 //! Fuzz target: privacy-preserving encoding invariants.
 //!
-//! Tests that `to_bytes` / `from_bytes` round-trips work correctly for the
-//! privacy-preserving `Message` type, and that `from_circuit_output`
-//! maps each circuit-output field onto the resulting `Message` unchanged.
+//! Tests that the Borsh encoding of the privacy-preserving `Message` type round-trips, and
+//! that `from_circuit_output` maps each circuit-output field onto the resulting `Message`
+//! unchanged.
 //!
 //! `PrivacyPreservingTransaction` is also tested for serialisation stability
 //! (non-empty, deterministic bytes) without requiring a real ZK receipt.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use nssa::{
-    AccountId, PrivateKey, PublicKey,
-    PrivacyPreservingTransaction,
-    privacy_preserving_transaction::{
-        Message as PPMessage,
-        WitnessSet as PPWitnessSet,
-        circuit::Proof,
-        message::PublicActionWithID,
-    },
+    AccountId, Actor, BoundaryStep, Delivery, PrivacyPreservingTransaction,
+    PublicExecutionContext,
+    native_token::Message as NativeMessage,
+    privacy_preserving_transaction::{Message as PPMessage, circuit::Proof},
+    test_utils::{TestSigner, privacy_witness_for, signed_by},
 };
 use nssa_core::{
-    PrivacyPreservingCircuitOutput, PublicAction,
-    account::Nonce,
-    execution_state::DeferredPublicEffect,
-    native_token::NATIVE_TOKEN_PROGRAM_ID,
-    program::{BlockValidityWindow, TimestampValidityWindow},
+    Commitment, EncryptedNote, Nullifier, PrivacyPreservingCircuitOutput, PrivateAction,
+    ProvenExecution,
+    account::{Account, Nonce},
+    program::{MessageEnvelope, ValidityWindow, ValidityWindows},
 };
 
-/// Build a minimal `Message` with no private state.
-fn minimal_message() -> PPMessage {
-    let addr = AccountId::from(
-        &PublicKey::new_from_private_key(
-            &PrivateKey::try_new([1_u8; 32]).expect("known-good"),
-        ),
-    );
+/// Build a `Message` with no private state, signed by `signers` at nonces 0, 1, ….
+fn minimal_message(signers: &[&TestSigner]) -> PPMessage {
+    let nonces: BTreeMap<AccountId, Nonce> = signers
+        .iter()
+        .map(|signer| signer.account_id())
+        .zip((0_u128..).map(Nonce))
+        .collect();
     PPMessage {
-        public_actions: vec![PublicActionWithID {
-            account_id: addr,
-            effects: vec![],
-        }],
-        nonces: vec![Nonce::from(0_u128)],
-        private_actions: vec![],
-        block_validity_window: BlockValidityWindow::new_unbounded(),
-        timestamp_validity_window: TimestampValidityWindow::new_unbounded(),
-        program_image_claims: vec![],
+        public_context: signer_context(&nonces),
+        nonces,
+        ..PPMessage::default()
     }
+}
+
+/// Every signer, and its native-token actor under its authority.
+fn signer_context(nonces: &BTreeMap<AccountId, Nonce>) -> PublicExecutionContext {
+    let actors = nonces.keys().copied().map(Actor::native_balance);
+    PublicExecutionContext::new(
+        signed_by(actors, nonces.keys().copied()),
+        nonces.keys().copied(),
+    )
 }
 
 fuzz_props::fuzz_entry!(|data: &[u8]| {
     // ── INVARIANT [MessageEncodingRoundtrip] ──────────────────────────────────
-    // `Message::to_bytes()` followed by `Message::from_bytes()` must reproduce
-    // the original message.  Catches mutations that return `vec![]`, `vec![0]`,
-    // or `vec![1]` — these break round-trip identity.
-    {
-        let msg = minimal_message();
-        let encoded = msg.to_bytes();
-
-        // Non-empty: catches `→ vec![]`
-        assert!(
-            !encoded.is_empty(),
+    // Encoding a `Message` and decoding it again must reproduce
+    // the original message.
+    // Several numbers of signers, hence of declared actors and nonces.
+    for n_signers in 0_u8..4 {
+        let signers: Vec<TestSigner> = (1..=n_signers).map(TestSigner::new).collect();
+        let msg = minimal_message(&signers.iter().collect::<Vec<_>>());
+        let encoded = borsh::to_vec(&msg).expect("a message serialises");
+        let decoded: PPMessage = borsh::from_slice(&encoded).expect(
             "INVARIANT VIOLATION [MessageEncodingRoundtrip]: \
-             Message::to_bytes must not return an empty vec",
+             decode(encode(msg)) must succeed",
         );
-
-        let decoded = PPMessage::from_bytes(&encoded)
-            .expect("INVARIANT VIOLATION [MessageEncodingRoundtrip]: \
-                     from_bytes(to_bytes(msg)) must succeed");
-
-        let re_encoded = decoded.to_bytes();
         assert_eq!(
-            encoded,
-            re_encoded,
+            decoded, msg,
             "INVARIANT VIOLATION [MessageEncodingRoundtrip]: \
-             encode(decode(encode(msg))) != encode(msg)",
+             decode(encode(msg)) != msg for a {n_signers}-signer message",
         );
     }
 
@@ -79,10 +71,10 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     // `PrivacyPreservingTransaction::to_bytes()` must return a non-empty byte
     // slice and be deterministic.  Catches mutations that return `vec![]` etc.
     {
-        let key = PrivateKey::try_new([1_u8; 32]).expect("known-good");
-        let msg = minimal_message();
+        let signer = TestSigner::new(1);
+        let msg = minimal_message(&[&signer]);
         let proof = Proof::from_inner(vec![0xDE_u8, 0xAD, 0xBE, 0xEF]);
-        let ws = PPWitnessSet::for_message(&msg, proof, &[&key]);
+        let ws = privacy_witness_for(&msg, proof, &[&signer]);
         let tx = PrivacyPreservingTransaction::new(msg, ws);
 
         let bytes1 = tx.to_bytes();
@@ -112,123 +104,78 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     }
 
     // ── INVARIANT [CircuitOutputMapping] ──────────────────────────────────────
-    // `from_circuit_output` carries each circuit-output field onto the resulting
-    // `Message` unchanged — every public action's pre-state account id is paired with its
-    // post-state, private actions are carried verbatim — and threads through the
-    // caller-supplied nonces.  The function performs no validation of its own, so assert
-    // the field mapping, which catches a mutation that drops, swaps, or defaults any
-    // carried field.
+    // `from_circuit_output` carries the circuit output's public context and execution onto
+    // the resulting `Message` unchanged and threads through the caller-supplied nonces.  The
+    // function performs no validation of its own, so assert the field mapping, which catches
+    // a mutation that drops, swaps, or defaults any carried field.
     {
-        let addr = AccountId::from(
-            &PublicKey::new_from_private_key(
-                &PrivateKey::try_new([1_u8; 32]).expect("known-good"),
-            ),
-        );
-        let nonces = vec![Nonce::from(7_u128)];
-        let effects = vec![DeferredPublicEffect {
-            program_account_id: NATIVE_TOKEN_PROGRAM_ID,
-            shard_program_account_id: NATIVE_TOKEN_PROGRAM_ID,
-            data: vec![42],
-        }];
-
-        let output = PrivacyPreservingCircuitOutput {
-            public_actions: vec![PublicAction {
-                account_id: addr,
-                is_authorized: true,
-                effects: effects.clone(),
+        let addr = TestSigner::new(1).account_id();
+        let nonces = BTreeMap::from([(addr, Nonce(7))]);
+        let public_context = signer_context(&nonces);
+        let execution = ProvenExecution {
+            boundary: vec![
+                BoundaryStep::PrivateToPublic(Delivery {
+                    envelope: MessageEnvelope {
+                        from: Actor::native_balance(AccountId::new([2; 32])),
+                        to: Actor::native_balance(addr),
+                        message: borsh::to_vec(&NativeMessage::Credit(42))
+                            .expect("a native message serialises"),
+                    },
+                    grants: BTreeSet::new(),
+                    pda_seeds: BTreeSet::new(),
+                }),
+                BoundaryStep::EndPublicSubtree,
+            ],
+            private_actions: vec![PrivateAction {
+                nullifier: Nullifier::for_dummy(&[3; 32]),
+                root: [4; 32],
+                commitment: Commitment::new(&AccountId::new([5; 32]), &Account::default()),
+                encrypted_post_state: EncryptedNote::default(),
             }],
-            private_actions: vec![],
-            block_validity_window: BlockValidityWindow::new_unbounded(),
-            timestamp_validity_window: TimestampValidityWindow::new_unbounded(),
-            program_image_claims: vec![],
+            validity: ValidityWindows {
+                blocks: ValidityWindow::from(..6),
+                timestamps: ValidityWindow::from(..8),
+            },
+            ..ProvenExecution::default()
         };
 
-        let msg = PPMessage::from_circuit_output(nonces.clone(), output);
+        let msg = PPMessage::from_circuit_output(
+            nonces.clone(),
+            PrivacyPreservingCircuitOutput {
+                public_context: public_context.clone(),
+                execution: execution.clone(),
+            },
+        );
 
         assert_eq!(
             msg.public_account_ids(),
             vec![addr],
             "INVARIANT VIOLATION [CircuitOutputMapping]: \
-             public action account ids not carried from the circuit output",
+             declared public accounts not carried from the circuit output",
         );
         assert_eq!(
-            msg.nonces, nonces,
-            "INVARIANT VIOLATION [CircuitOutputMapping]: nonces not threaded through unchanged",
-        );
-        assert_eq!(
-            msg.public_actions,
-            vec![PublicActionWithID {
-                account_id: addr,
-                effects,
-            }],
+            msg,
+            PPMessage {
+                public_context,
+                execution,
+                nonces,
+                ..PPMessage::default()
+            },
             "INVARIANT VIOLATION [CircuitOutputMapping]: \
-             public effects not carried from the circuit output",
-        );
-        assert!(
-            msg.private_actions.is_empty(),
-            "INVARIANT VIOLATION [CircuitOutputMapping]: \
-             private actions must be carried verbatim (here: empty)",
+             circuit output or nonces not carried onto the message unchanged",
         );
     }
 
     // ── Raw fuzz decode tests ─────────────────────────────────────────────────
-    // Fuzz the Message decoder for no-panic and canonical round-trip.
-    {
-        // No-panic on arbitrary bytes:
-        let _ = PPMessage::from_bytes(data);
-
-        // Canonical round-trip: if fuzz bytes decode, re-encoding must reproduce them.
-        if let Ok(msg) = PPMessage::from_bytes(data) {
-            let re_encoded = msg.to_bytes();
-            assert_eq!(
-                data,
-                re_encoded.as_slice(),
-                "INVARIANT VIOLATION: PP Message decoded from raw bytes but \
-                 re-encoding differs (non-canonical encoding accepted)",
-            );
-        }
-    }
-
-    // ── Varied-size message round-trips ──────────────────────────────────────
-    // Verify round-trip for several multi-account messages.
-    for n_accounts in [0, 1, 2, 3] {
-        let mut public_actions = Vec::new();
-        let mut nonces = Vec::new();
-        for i in 0..n_accounts {
-            let key_bytes = [i + 1_u8; 32];
-            if let Ok(key) = PrivateKey::try_new(key_bytes) {
-                let pk = PublicKey::new_from_private_key(&key);
-                public_actions.push(PublicActionWithID {
-                    account_id: AccountId::from(&pk),
-                    effects: vec![],
-                });
-                nonces.push(Nonce::from(i as u128));
-            }
-        }
-
-        let msg = PPMessage {
-            public_actions,
-            nonces,
-            private_actions: vec![],
-            block_validity_window: BlockValidityWindow::new_unbounded(),
-            timestamp_validity_window: TimestampValidityWindow::new_unbounded(),
-            program_image_claims: vec![],
-        };
-
-        let encoded = msg.to_bytes();
-        assert!(
-            !encoded.is_empty(),
-            "INVARIANT VIOLATION [MessageEncodingRoundtrip]: \
-             Message::to_bytes must not be empty for a {n_accounts}-account message",
-        );
-
-        let decoded = PPMessage::from_bytes(&encoded)
-            .expect("round-trip must succeed for well-formed message");
+    // Fuzz the Message decoder for no-panic and canonical round-trip: if fuzz bytes decode,
+    // re-encoding must reproduce them.
+    if let Ok(msg) = borsh::from_slice::<PPMessage>(data) {
+        let re_encoded = borsh::to_vec(&msg).expect("a message serialises");
         assert_eq!(
-            encoded,
-            decoded.to_bytes(),
-            "INVARIANT VIOLATION [MessageEncodingRoundtrip]: \
-             round-trip failed for {n_accounts}-account message",
+            data,
+            re_encoded.as_slice(),
+            "INVARIANT VIOLATION: PP Message decoded from raw bytes but \
+             re-encoding differs (non-canonical encoding accepted)",
         );
     }
 });

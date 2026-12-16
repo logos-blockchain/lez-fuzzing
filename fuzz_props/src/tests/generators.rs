@@ -1,11 +1,13 @@
 //! Tests that detect mutations in `generators.rs`.
 
 use arbitrary::Unstructured;
-use nssa::{AccountId, PrivateKey};
+use common::transaction::LeeTransaction;
+use nssa::{AccountId, signature::PublicAccountSecret};
+use nssa_core::account::Nonce;
 
 use crate::generators::{
     FuzzAccount, arb_fuzz_native_transfer, arbitrary_fuzz_state, biased_valid_nonce_amount,
-    signer_account_ids, test_accounts,
+    signable_nonce, signer_account_ids, test_accounts,
 };
 
 /// Verifies that `signer_account_ids` returns a **non-empty** list for a properly signed
@@ -13,12 +15,12 @@ use crate::generators::{
 #[test]
 fn signer_ids_nonempty_for_signed_public_tx() {
     let accounts = test_accounts();
-    let (from_id, from_key) = &accounts[0];
+    let (from_id, signer) = &accounts[0];
     let (to_id, _) = &accounts[1];
 
     let tx = common::test_utils::create_transaction_native_token_transfer(
         *from_id, 0, // nonce 0 — genesis nonce for the account
-        *to_id, 100, from_key,
+        *to_id, 100, signer,
     );
 
     let ids = signer_account_ids(&tx);
@@ -34,27 +36,27 @@ fn signer_ids_nonempty_for_signed_public_tx() {
 #[test]
 fn signer_ids_contains_the_signing_account() {
     let accounts = test_accounts();
-    let (from_id, from_key) = &accounts[0];
+    let (from_id, signer) = &accounts[0];
     let (to_id, _) = &accounts[1];
 
     let tx = common::test_utils::create_transaction_native_token_transfer(
-        *from_id, 0, *to_id, 100, from_key,
+        *from_id, 0, *to_id, 100, signer,
     );
 
     let ids = signer_account_ids(&tx);
     assert!(
         ids.contains(from_id),
-        "signer_account_ids must contain the account ID of the private key that signed \
+        "signer_account_ids must contain the account ID of the secret that signed \
          the transaction; got {ids:?} but expected it to contain {from_id:?}"
     );
 }
 
-/// A buffer whose bytes are all distinct within any 80-byte window (the per-account
-/// stride: 32 id + 16 balance + 32 key), so each generated account gets a distinct ID
+/// A buffer whose bytes are all distinct within any 48-byte window (the per-account
+/// stride: 32 secret + 16 balance), so each generated account gets a distinct ID
 /// and the dedup pass in `arbitrary_fuzz_state` does not collapse the count.  Using
-/// `buf[i] = i` works because two account-ID windows starting at offsets `a` and `b`
+/// `buf[i] = i` works because two secret windows starting at offsets `a` and `b`
 /// (both `< 256`) are equal only when `a ≡ b (mod 256)`, which never holds for the
-/// `1 + j*80` offsets of the first eight accounts.
+/// `1 + j*48` offsets of the first eight accounts.
 fn distinct_byte_buffer(len: usize) -> Vec<u8> {
     (0_u8..=255).cycle().take(len).collect()
 }
@@ -93,8 +95,8 @@ fn fuzz_state_count_uses_modulo_not_div_or_add() {
 
 #[test]
 fn fuzz_state_excludes_reserved_system_ids() {
-    // Genesis overwrites the bridge (balance = u128::MAX) and the other system accounts
-    // after inserting the supplied genesis accounts; a generated account colliding with one
+    // Genesis keeps its own bridge (balance = u128::MAX) and other system accounts over the
+    // supplied genesis accounts; a generated account colliding with one
     // would read back a balance the cap never produced, overflowing conservation sums.
     // The generator must therefore never emit a reserved system ID.
     let reserved = crate::genesis::reserved_account_ids();
@@ -105,16 +107,16 @@ fn fuzz_state_excludes_reserved_system_ids() {
         assert!(
             !reserved.contains(&acc.account_id),
             "arbitrary_fuzz_state emitted reserved system account ID {:?} \u{2014} \
-             genesis would overwrite it and break the balance-conservation invariant",
+             genesis would ignore it and break the balance-conservation invariant",
             acc.account_id
         );
     }
 }
 
 /// `reserved_account_ids` must name exactly the accounts `genesis_state` populates itself:
-/// the bridge, the sequencer-stake config, the three clock accounts and the three fee
-/// accounts. An empty or defaulted list would silently disable the exclusion above and let
-/// a generated account be overwritten at genesis.
+/// the bridge, the sequencer-stake config, the clock account, the three fee accounts and the
+/// system upgrader's registry. An empty or defaulted list would silently disable the
+/// exclusion above and let a generated account lose its balance at genesis.
 #[test]
 fn reserved_account_ids_match_genesis_system_accounts() {
     let reserved = crate::genesis::reserved_account_ids();
@@ -127,12 +129,14 @@ fn reserved_account_ids_match_genesis_system_accounts() {
         reserved.contains(&system_accounts::sequencer_stake_config_account_id()),
         "reserved ids must include the sequencer-stake config account"
     );
-    for id in system_accounts::clock_account_ids() {
-        assert!(
-            reserved.contains(&id),
-            "reserved ids must include clock account {id:?}"
-        );
-    }
+    assert!(
+        reserved.contains(&system_accounts::clock_account_id()),
+        "reserved ids must include the clock account"
+    );
+    assert!(
+        reserved.contains(&system_upgrader_core::registry_account_id()),
+        "reserved ids must include the system upgrader's registry"
+    );
     for id in system_accounts::fee_account_ids() {
         assert!(
             reserved.contains(&id),
@@ -141,7 +145,7 @@ fn reserved_account_ids_match_genesis_system_accounts() {
     }
     assert_eq!(
         reserved.len(),
-        8,
+        7,
         "reserved ids must contain no extra entries"
     );
 
@@ -215,16 +219,8 @@ fn fuzz_state_balances_bounded_by_max_div_8() {
 #[test]
 fn native_transfer_index_uses_modulo_not_div_add() {
     let accounts = vec![
-        FuzzAccount {
-            account_id: AccountId::new([1_u8; 32]),
-            balance: 1_000_000,
-            private_key: PrivateKey::try_new([1_u8; 32]).expect("scalar 1 is a valid private key"),
-        },
-        FuzzAccount {
-            account_id: AccountId::new([2_u8; 32]),
-            balance: 1_000_000,
-            private_key: PrivateKey::try_new([2_u8; 32]).expect("scalar 2 is a valid private key"),
-        },
+        FuzzAccount::new(&PublicAccountSecret::new([1_u8; 32]), 1_000_000),
+        FuzzAccount::new(&PublicAccountSecret::new([2_u8; 32]), 1_000_000),
     ];
 
     // All-0xFF bytes: the from_idx byte = 255, to_idx byte = 255.
@@ -281,4 +277,72 @@ fn biased_amount_wraps_modulo_balance_plus_one() {
     assert_eq!(biased_valid_nonce_amount(0, 10, 100).1, 10);
     // balance 0 → modulus 1 → amount always 0.
     assert_eq!(biased_valid_nonce_amount(0, u128::MAX, 0).1, 0);
+}
+
+/// Only `u128::MAX` has no key for the next nonce; every other draw must pass unchanged.
+#[test]
+fn signable_nonce_only_clamps_the_maximum() {
+    for nonce in [0, 1, u128::MAX - 2, u128::MAX - 1] {
+        assert_eq!(signable_nonce(nonce), nonce);
+    }
+    assert_eq!(signable_nonce(u128::MAX), u128::MAX - 1);
+}
+
+/// The clamp must be wired into the adversarial nonce draw: an all-`0xFF` tail draws
+/// `u128::MAX`, at which signing panics.
+#[test]
+fn native_transfer_survives_the_maximum_nonce_draw() {
+    let accounts = vec![FuzzAccount::new(
+        &PublicAccountSecret::new([1_u8; 32]),
+        1_000_000,
+    )];
+    // [from_idx, to_idx, biased=false, nonce (16 x 0xFF), amount...]
+    let mut buf = vec![0xFF_u8; 64];
+    buf[..3].fill(0);
+    let tx = arb_fuzz_native_transfer(&mut Unstructured::new(&buf), &accounts)
+        .expect("a drawn transfer is always signable");
+    let LeeTransaction::Public(tx) = tx else {
+        panic!("a native transfer is a public transaction");
+    };
+    assert_eq!(
+        tx.message().nonces.get(&accounts[0].account_id),
+        Some(&Nonce(u128::MAX - 1))
+    );
+}
+
+/// An account receiving its own transfer is debited and credited through one actor, so the
+/// protocol accepts it and the balance is unchanged.
+#[test]
+fn native_self_transfer_is_accepted_and_keeps_the_balance() {
+    let account = FuzzAccount::new(&PublicAccountSecret::new([1_u8; 32]), 1_000);
+    let id = account.account_id;
+    let mut state = crate::genesis::genesis_state(&[(id, account.balance)], vec![]);
+    let tx = common::test_utils::create_transaction_native_token_transfer(
+        id,
+        0,
+        id,
+        400,
+        &account.signer,
+    );
+
+    tx.transaction_stateless_check()
+        .expect("a self-transfer is well formed")
+        .execute_check_on_state(&mut state, 1, 0)
+        .expect("a self-transfer within the balance must be accepted");
+
+    assert_eq!(crate::invariants::native_balance(&state, id), 1_000);
+    assert_eq!(state.get_account_by_id(id).nonce, Nonce(1));
+}
+
+/// `genesis_state` must build the state LEZ itself starts from, apart from user accounts.
+#[test]
+fn genesis_state_matches_testnet_initial_state() {
+    let balances: Vec<(AccountId, u128)> = testnet_initial_state::initial_public_user_accounts()
+        .into_iter()
+        .map(|account| (account.account_id, account.balance))
+        .collect();
+    assert!(
+        crate::genesis::genesis_state(&balances, vec![]) == testnet_initial_state::initial_state(),
+        "genesis_state has drifted from testnet_initial_state::initial_state()"
+    );
 }

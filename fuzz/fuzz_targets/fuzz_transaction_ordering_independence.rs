@@ -68,9 +68,9 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     let mut base = fuzz_props::genesis::genesis_state(&init_accs, vec![]);
 
     // ── Seed the commitment set ──────────────────────────────────────────────────────────
-    // A nullifier only passes check 6 when its digest is in `root_history`, which starts empty
-    // and is seeded only once a commitment-bearing transaction applies. Reuse the
-    // proven-reachable generator to grow it; individual outcomes don't matter here.
+    // A nullifier only passes `check_nullifiers_are_valid` when its digest is in `root_history`.
+    // Genesis seeds that history; applying transactions grows it, so the pair is also tried
+    // against later roots. Individual outcomes don't matter here.
     let n_seed: u8 = u8::arbitrary(&mut u).unwrap_or(0) % 4;
     for i in 0..n_seed {
         let Ok(tx) = arb_privacy_preserving_tx(&mut u, &base, &fuzz_accs) else {
