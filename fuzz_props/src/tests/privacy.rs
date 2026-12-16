@@ -71,7 +71,21 @@ fn synthesized_proof_passes_verification_and_applies() {
     );
 }
 
-/// Negative counterpart to the test above: the synthesised `FakeReceipt` is a forgery that
+/// A pure-private transaction must name its signer in the public context too. Otherwise the
+/// stateless check rejects it, and `fuzz_transaction_ordering_independence` would compare
+/// transactions that are never accepted in either order.
+#[test]
+fn pure_private_tx_declares_its_signer() {
+    let state = crate::genesis::genesis_state(&[], vec![]);
+    let signer = nssa::test_utils::TestSigner::new(1);
+    let tx = build_pure_private_tx(&state, Some(&signer), vec![valid_private_action(&state, 7)]);
+    assert_eq!(signer_ids(&tx), [signer.account_id()]);
+    LeeTransaction::PrivacyPreserving(tx)
+        .transaction_stateless_check()
+        .expect("a signed pure-private transaction must pass the stateless check");
+}
+
+/// Negative counterpart to `synthesized_proof_passes_verification_and_applies`: the synthesised `FakeReceipt` is a forgery that
 /// must pass **only** under `RISC0_DEV_MODE`. With dev mode off, `Receipt::verify` runs the
 /// real integrity check, the fake fails it, and the executor must reject the transaction at
 /// check 6 — never reaching the public part or `apply_state_diff`.
@@ -302,6 +316,8 @@ fn arb_privacy_preserving_tx_generator_invariants() {
     let mut saw_garbage = false;
     let mut max_crossings = 0_usize;
     let mut saw_evidence = false;
+    let mut saw_block_window = false;
+    let mut saw_timestamp_window = false;
 
     for _ in 0..2000_usize {
         rng.fill(&mut buf);
@@ -339,6 +355,13 @@ fn arb_privacy_preserving_tx_generator_invariants() {
         let public_account_ids = msg.public_account_ids();
         max_crossings = max_crossings.max(msg.execution.boundary.len() / 2);
         saw_evidence |= !msg.admission_evidence.is_empty();
+        let validity = &msg.execution.validity;
+        saw_block_window |= validity.blocks.start().or(validity.blocks.end()).is_some();
+        saw_timestamp_window |= validity
+            .timestamps
+            .start()
+            .or(validity.timestamps.end())
+            .is_some();
         // `private_actions` count is drawn modulo 4 (0..=3), with a non-empty fallback.
         assert!(
             (1..=3).contains(&msg.execution.private_actions.len()),
@@ -426,6 +449,10 @@ fn arb_privacy_preserving_tx_generator_invariants() {
     assert!(
         saw_evidence,
         "the generator never proved a new account to be public"
+    );
+    assert!(
+        saw_block_window && saw_timestamp_window,
+        "the generator never bounded a block or timestamp validity window"
     );
     // The garbage-proof branch (~1 in 8) must be reachable at all.
     assert!(saw_garbage, "the generator never produced a garbage proof");

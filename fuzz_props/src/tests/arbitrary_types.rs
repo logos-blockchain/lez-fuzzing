@@ -86,6 +86,39 @@ fn arb_pub_tx_message_is_empty_with_zero_selector() {
         .0;
     assert!(msg.public_context.actors.is_empty());
     assert!(msg.nonces.is_empty());
+    assert!(msg.fee.is_none(), "a false draw declares no fee");
+}
+
+/// One signer at a drawn nonce, with the extra actors counted by a selector byte `% 4`.
+#[test]
+fn arb_signable_message_bounds_the_nonce_and_the_extra_actors() {
+    let mut buf = vec![1_u8]; // one signer
+    buf.extend([7_u8; 32]); // its secret
+    buf.push(0); // a drawn nonce instead of zero
+    buf.extend([0xFF_u8; 16]);
+    buf.extend([1_u8; 64]); // the root actor
+    buf.extend([2_u8; 32]); // the program of the signer's actor
+    buf.push(7); // 7 % 4 = 3 extra actors (`/` gives 1, `+` gives 11)
+    // Distinct bytes, so that no two extra actors collapse into one.
+    buf.extend((3_u8..=255).flat_map(|byte| std::iter::repeat_n(byte, 16)));
+
+    let signable = ArbSignableMessage::arbitrary(&mut Unstructured::new(&buf))
+        .expect("every leaf is a fill_buffer primitive");
+    assert_eq!(
+        signable
+            .message
+            .nonces
+            .values()
+            .map(|nonce| nonce.0)
+            .collect::<Vec<_>>(),
+        [u128::MAX / 2],
+        "the drawn nonce is halved, leaving room for the next key"
+    );
+    assert_eq!(
+        signable.message.public_context.actors.len(),
+        5,
+        "the root, one signer and three extra actors"
+    );
 }
 
 /// A signed [`ArbSignableMessage`] must pass the stateless checks whatever was drawn, with
