@@ -17,7 +17,7 @@ use testnet_initial_state::initial_recovery_bindings;
 /// Seeding a program recomputes its image id, which is far too slow to repeat for every fuzz
 /// input. The state is built once and cloned instead: its maps are persistent, so a clone is
 /// cheap.
-static SYSTEM_STATE: LazyLock<V03State> = LazyLock::new(|| {
+pub static SYSTEM_STATE: LazyLock<V03State> = LazyLock::new(|| {
     GenesisBuilder::new()
         .with_public_accounts(system_accounts())
         .with_recovery_bindings(initial_recovery_bindings())
