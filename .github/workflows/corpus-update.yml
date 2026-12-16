@@ -202,6 +202,10 @@ jobs:
         env:
           AFL_SKIP_CPUFREQ: "1"
           AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: "1"
+          # The afl crate loops over inputs forever unless told otherwise. afl-cmin first runs
+          # the target once without a forkserver, so without this the target never exits and
+          # afl-cmin gives up with "no instrumentation output detected".
+          AFL_FUZZER_LOOPCOUNT: "1"
         run: |
           T="${{ matrix.target }}"
           SRC="corpus/afl/$T"
@@ -217,14 +221,25 @@ jobs:
           if [ "$T" = "fuzz_stateful_model_lockstep" ]; then
             TFLAG="-t 5000"
           fi
-          # afl-cmin can fail on pathological corpora; fall back to leaving SRC as-is.
-          if afl-cmin $TFLAG -i "$SRC" -o "afl-cmin/$T" -- "fuzz/target/release/$T"; then
-            rm -rf "$SRC"
-            mkdir -p "$SRC"
-            cp "afl-cmin/$T"/* "$SRC"/ 2>/dev/null || true
-          else
-            echo "afl-cmin failed — keeping corpus/afl/$T unchanged."
+          # afl-cmin sizes the coverage map to the target, but the AFL++ runtime expects at
+          # least 64 KiB: a target with a smaller map would crash on every input.
+          # (The target prints its map size, then exits with an error code.)
+          AFL_MAP_SIZE=$(AFL_DUMP_MAP_SIZE=1 "fuzz/target/release/$T" || true)
+          [ "${AFL_MAP_SIZE:-0}" -ge 65536 ] || AFL_MAP_SIZE=65536
+          export AFL_MAP_SIZE
+          # Each input gets its own process (see AFL_FUZZER_LOOPCOUNT), and targets that build a
+          # genesis state take about a second to start: use every core.
+          #
+          # A failure fails this job, so the target's corpus is not uploaded and stays as it is
+          # in the repository. Uploading it unminimised instead would let it grow every week.
+          # afl-cmin also succeeds with an empty result if every input crashes the target.
+          if ! afl-cmin -T all $TFLAG -i "$SRC" -o "afl-cmin/$T" -- "fuzz/target/release/$T" \
+            || [ -z "$(ls "afl-cmin/$T" 2>/dev/null)" ]; then
+            echo "::error::afl-cmin did not minimise corpus/afl/$T"
+            exit 1
           fi
+          rm -rf "$SRC"
+          mv "afl-cmin/$T" "$SRC"
           echo "minimised corpus/afl/$T: $before → $(ls "$SRC" | wc -l) inputs"
 
       - name: Upload corpus
