@@ -1,8 +1,8 @@
 name: Corpus update
 
-# Fully-automated weekly corpus maintenance.
+# Fully-automated monthly corpus maintenance.
 #
-#   Every Sunday, for each fuzz target (libFuzzer + AFL++ lanes, in parallel):
+#   On the 1st of every month, for each fuzz target (libFuzzer + AFL++ lanes, in parallel):
 #     Phase 1 — GROW:     fuzz for 30 min starting from the checked-in corpus,
 #                         keeping every new input it discovers.
 #     Phase 2 — MINIMISE: re-minimise that target's *entire* corpus
@@ -21,7 +21,7 @@ name: Corpus update
 
 on:
   schedule:
-    - cron: "0 3 * * 0"     # Sundays, 03:00 UTC
+    - cron: "0 3 1 * *"     # 1st of every month, 03:00 UTC
   workflow_dispatch:
     inputs:
       duration:
@@ -59,7 +59,7 @@ jobs:
             DUR="${{ inputs.duration }}"
             MIN="${{ inputs.minimize_only }}"
           else
-            DUR="1800"      # scheduled weekly grow: 30 minutes per target
+            DUR="1800"      # scheduled monthly grow: 30 minutes per target
             MIN="false"
           fi
           [ -n "$DUR" ] || DUR="1800"
@@ -367,7 +367,7 @@ jobs:
           total=${#changes[@]}
 
           {
-            echo "Automated weekly corpus update produced by"
+            echo "Automated monthly corpus update produced by"
             echo "\`.github/workflows/corpus-update.yml\` (run [#${RUN_ID}](${RUN_URL}))."
             echo
             echo "Per target, in parallel: **Phase 1** fuzzed ${DURATION}s (libFuzzer + AFL++),"
@@ -456,8 +456,8 @@ jobs:
           add-paths: |
             corpus/libfuzz/**
             corpus/afl/**
-          commit-message: "chore: weekly corpus update (grow + minimise)"
-          title: "chore: automated weekly corpus update"
+          commit-message: "chore: monthly corpus update (grow + minimise)"
+          title: "chore: automated monthly corpus update"
           labels: |
             automation
             corpus
