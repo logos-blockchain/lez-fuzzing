@@ -2,36 +2,36 @@
 //! Fuzz target: `NullifierSet` Borsh serialisation.
 //!
 //! The `NullifierSet` has a hand-written `BorshDeserialize` (in
-//! `lee/state_machine/src/state.rs`) that rejects duplicate nullifiers via
-//! `if !set.insert(n)`.  This target verifies that:
+//! `lee/state_machine/src/state/mod.rs`) that rejects duplicate nullifiers via
+//! `if set.contains(&n)`.  This target verifies that:
 //!
-//! 1. States containing distinct nullifiers survive a Borsh round-trip.  The
-//!    `delete-!` mutation at `state.rs:104` flips the dedup check so that
-//!    `deserialize_reader` errors on the *first* (non-duplicate) element; a state
+//! 1. States containing distinct nullifiers survive a Borsh round-trip.  A
+//!    mutation that inverts the dedup check makes
+//!    `deserialize_reader` error on the *first* (non-duplicate) element; a state
 //!    with two distinct nullifiers then fails to deserialise, tripping Part 1.
 //! 2. Feeding arbitrary fuzz bytes to the `V03State` deserialiser never panics.
 //!
 //! # Corpus note
 //!
 //! A single `\x00` seed is sufficient — Part 1 uses fixed inputs and catches the
-//! `delete-!` mutation without fuzz-driven state.
+//! inverted-check mutation without fuzz-driven state.
 
 use nssa::{Account, AccountId, V03State};
 use nssa_core::{Commitment, Nullifier};
 
 fuzz_props::fuzz_entry!(|data: &[u8]| {
     // ── Part 1: State with nullifiers — Borsh round-trip ─────────────────────
-    // Create a V03State that contains committed nullifiers via the
-    // `initial_private_accounts` constructor argument.
+    // Create a V03State that contains spent nullifiers via the `private_accounts`
+    // argument of `genesis_state` (which requires `RISC0_DEV_MODE=1`).
     //
-    // With state.rs:105 mutation (delete `!`):
+    // With the dedup check inverted:
     // - `BorshDeserialize for NullifierSet` returns `Err` on the FIRST element
     // - `borsh::from_slice::<V03State>(&bytes)` returns Err
     // - The assert_eq below fires → mutation CAUGHT
     {
-        // Two deterministic nullifier values (use from_byte_array):
-        let null1 = Nullifier::from_byte_array([0xAA_u8; 32]);
-        let null2 = Nullifier::from_byte_array([0xBB_u8; 32]);
+        // Two deterministic nullifier values:
+        let null1 = Nullifier::for_dummy(&[0xAA_u8; 32]);
+        let null2 = Nullifier::for_dummy(&[0xBB_u8; 32]);
         // Commitment::new takes (&AccountId, &Account):
         let comm1 = Commitment::new(&AccountId::new([0x11_u8; 32]), &Account::default());
         let comm2 = Commitment::new(&AccountId::new([0x22_u8; 32]), &Account::default());
@@ -52,7 +52,7 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
         let state2 = borsh::from_slice::<V03State>(&bytes)
             .expect("INVARIANT VIOLATION [NullifierSetRoundtrip]: \
                      borsh::from_slice of a state with nullifiers must succeed \
-                     (mutation delete-! in NullifierSet::deserialize_reader detected)");
+                     (inverted dedup check in NullifierSet::deserialize_reader detected)");
 
         // Re-encode and verify idempotence:
         let bytes2 = borsh::to_vec(&state2)

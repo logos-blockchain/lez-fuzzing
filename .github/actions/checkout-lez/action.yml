@@ -14,7 +14,7 @@ inputs:
       `just update-lez`, replace this SHA, and open a PR. The scheduled
       lez-compat workflow overrides this with `main` to detect upstream drift.
     required: false
-    default: 1a003bfbfb89fcf987f62975cd08a401169e1b8c
+    default: 347821138182b9daf09b5a8472ef003d959f51b2
 
 runs:
   using: composite

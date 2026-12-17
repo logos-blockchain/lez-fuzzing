@@ -1,65 +1,62 @@
 use arbitrary::{Arbitrary, Unstructured};
-use common::{block::HashableBlockData, transaction::LeeTransaction};
-use nssa::{AccountId, PrivateKey, PublicKey};
+use common::{
+    block::{HashableBlockData, TransactionReceipt},
+    transaction::LeeTransaction,
+};
+use nssa::{AccountId, signature::PublicAccountSecret, test_utils::TestSigner};
 
-use crate::arbitrary_types::{ArbLeeTransaction, ArbPrivateKey};
+use crate::arbitrary_types::{ArbLeeTransaction, ArbPublicAccountSecret};
 use proptest::prelude::*;
 use testnet_initial_state::initial_pub_accounts_private_keys;
 
 // ── Signer account ID extraction ─────────────────────────────────────────────
 
-/// Extract the [`AccountId`]s of all signers from a transaction's
-/// witness set.  Used by fuzz targets that need to verify nonce
-/// increments after `execute_check_on_state`.
-#[must_use]
-pub fn signer_account_ids(tx: &common::transaction::LeeTransaction) -> Vec<nssa::AccountId> {
-    use common::transaction::LeeTransaction;
-    match tx {
-        LeeTransaction::Public(pt) => pt
-            .witness_set()
-            .signatures_and_public_keys()
-            .iter()
-            .map(|(_, pk)| nssa::AccountId::from(pk))
-            .collect(),
-        LeeTransaction::PrivacyPreserving(pt) => pt
-            .witness_set()
-            .signatures_and_public_keys()
-            .iter()
-            .map(|(_, pk)| nssa::AccountId::from(pk))
-            .collect(),
-    }
-}
-
-/// The public-account [`AccountId`] that a transaction signed with `key` will have as its
-/// signer — i.e. exactly what the validator derives from the witness set.
+/// Extract the [`AccountId`]s of all signers of a transaction.  Used by fuzz targets that
+/// need to verify nonce increments after `execute_check_on_state`.
 ///
-/// Centralises the `AccountId::from(&PublicKey::new_from_private_key(key))` derivation that
-/// funded-account generation and the privacy synthesiser both depend on, so the funded
-/// account and its signer never drift apart again.
+/// A message names its signers as the keys of its nonce map; the witness entries only pair
+/// with them by position.
 #[must_use]
-pub fn account_id_for_key(key: &PrivateKey) -> AccountId {
-    AccountId::from(&PublicKey::new_from_private_key(key))
+pub fn signer_account_ids(tx: &LeeTransaction) -> Vec<AccountId> {
+    match tx {
+        LeeTransaction::Public(tx) => tx.message().nonces.keys().copied().collect(),
+        LeeTransaction::PrivacyPreserving(tx) => tx.message().nonces.keys().copied().collect(),
+    }
 }
 
 // ── Fuzz-driven state generation ─────────────────────────────────────────────
 
-/// An account with a fuzz-driven balance and private key, plus the [`AccountId`]
-/// **derived from that key**.
+/// An account with a fuzz-driven balance and secret, plus the [`AccountId`]
+/// **derived from that secret**.
 ///
-/// Deriving `account_id` from `private_key` (rather than drawing it independently)
-/// is what makes the funded account and its signer the *same* account: a transfer
-/// signed by `private_key` is then authorized to spend `account_id`, so downstream
-/// generators like [`arb_fuzz_native_transfer`] can actually reach the **successful**
-/// state-transition path instead of always being rejected as unauthorized. The key
-/// is still fuzz-driven, so account shapes (zero balance, [`u128::MAX`] balance,
-/// nonce wrap-around) remain controlled by the fuzzer.
+/// Deriving `account_id` from the secret (rather than drawing it independently) is what makes
+/// the funded account and its signer the *same* account: a transfer signed by `signer` is
+/// then authorized to spend `account_id`, so downstream generators like
+/// [`arb_fuzz_native_transfer`] can actually reach the **successful** state-transition path
+/// instead of always being rejected as unauthorized.
+///
+/// An account signs with a different key at every nonce. `signer` derives them all from the
+/// one secret, so it keeps signing validly as the account's nonce advances.
 pub struct FuzzAccount {
     pub account_id: AccountId,
     pub balance: u128,
-    pub private_key: PrivateKey,
+    pub signer: TestSigner,
 }
 
-/// Generate 1–8 fuzz-driven accounts with arbitrary IDs, balances, and keys.
+impl FuzzAccount {
+    /// The account held by `secret`, with the given genesis balance.
+    #[must_use]
+    pub fn new(secret: &PublicAccountSecret, balance: u128) -> Self {
+        let signer = TestSigner::from(secret);
+        Self {
+            account_id: signer.account_id(),
+            balance,
+            signer,
+        }
+    }
+}
+
+/// Generate 1–8 fuzz-driven accounts with arbitrary secrets (hence IDs) and balances.
 ///
 /// Call this before generating transactions so the constructed [`nssa::V03State`]
 /// has a shape controlled by the fuzzer rather than fixed at compile time.
@@ -77,13 +74,13 @@ pub struct FuzzAccount {
 /// The cap above is only sound if every generated balance survives genesis construction
 /// unchanged.  Two failure modes break that:
 ///
-/// * **Reserved system accounts.** [`crate::genesis::genesis_state`] inserts the bridge
-///   account (`balance = u128::MAX`) and the clock, sequencer-stake and fee accounts *after*
-///   the supplied genesis accounts, overwriting any generated account whose ID collides.  A
-///   fuzzer that lands on the bridge ID would make a caller read back `u128::MAX` instead of
-///   the capped balance it generated, overflowing the conservation sum — a harness false
-///   positive, not a protocol bug.  See [`crate::genesis::reserved_account_ids`].
-/// * **Duplicate IDs.** Genesis stores accounts in a `HashMap` keyed by ID, so duplicate
+/// * **Reserved system accounts.** [`crate::genesis::genesis_state`] keeps its own bridge
+///   account (`balance = u128::MAX`), clock, sequencer-stake, fee and upgrade-registry
+///   accounts, ignoring any generated account whose ID collides.  A fuzzer that lands on the
+///   bridge ID would make a caller read back `u128::MAX` instead of the capped balance it
+///   generated, overflowing the conservation sum — a harness false positive, not a protocol
+///   bug.  See [`crate::genesis::reserved_account_ids`].
+/// * **Duplicate IDs.** Genesis stores accounts in a map keyed by ID, so duplicate
 ///   IDs collapse to a single (last-write-wins) account, while a caller's per-ID balance sum
 ///   double-counts that account's balance.
 ///
@@ -98,24 +95,18 @@ pub fn arbitrary_fuzz_state(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<F
     let mut seen = std::collections::HashSet::with_capacity(n);
     let mut accounts = Vec::with_capacity(n);
     for _ in 0..n {
-        let private_key = ArbPrivateKey::arbitrary(u)?.0;
-        // Derive the account id from the key so the funded account *is* the signer;
-        // otherwise every "biased-valid" transfer is unauthorized and rejected.
-        let account_id = account_id_for_key(&private_key);
+        let secret = ArbPublicAccountSecret::arbitrary(u)?.0;
         // Divide by 8 so the sum of 8 accounts is at most u128::MAX, preventing
         // false-positive checked_add panics that would mask real inflation bugs.
         let balance = u128::arbitrary(u)? / 8;
 
         // Skip IDs that genesis would overwrite (reserved system accounts) or that would
         // collapse on insertion (duplicates); see the doc comment above.
-        if reserved.contains(&account_id) || !seen.insert(account_id) {
+        let account = FuzzAccount::new(&secret, balance);
+        if reserved.contains(&account.account_id) || !seen.insert(account.account_id) {
             continue;
         }
-        accounts.push(FuzzAccount {
-            account_id,
-            balance,
-            private_key,
-        });
+        accounts.push(account);
     }
     Ok(accounts)
 }
@@ -135,17 +126,26 @@ pub(crate) fn biased_valid_nonce_amount(
     (nonce, amount)
 }
 
+/// Clamp a raw nonce draw to one a [`TestSigner`] can sign at.
+///
+/// Signing at a nonce also derives the key for the next one, so there is no signature at
+/// [`u128::MAX`]: the helper would panic before the protocol sees the transaction.
+#[must_use]
+pub const fn signable_nonce(raw: u128) -> u128 {
+    if raw == u128::MAX { raw - 1 } else { raw }
+}
+
 /// Generate a native-transfer [`LeeTransaction`] between two accounts chosen
 /// from `accounts`.
 ///
-/// Because every account in the slice has a known private key, the resulting
+/// Because every account in the slice has a known secret, the resulting
 /// transaction is correctly signed and references account IDs that actually
 /// exist in the fuzz-generated state — giving the fuzzer a direct path to
 /// exercise **successful** state transitions rather than only rejection paths.
 ///
 /// Self-transfers (`from_idx == to_idx`) are allowed since they are a useful
-/// edge case: the protocol rejects them (duplicate shard selectors), so they
-/// drive that rejection path.
+/// edge case: the one declared actor is debited and then credited, so an accepted
+/// self-transfer must leave the balance as it was.
 ///
 /// The `nonce`/`amount` draw is biased toward valid inputs so the success path
 /// is actually reached, with a minority branch for the rejection paths.
@@ -167,7 +167,7 @@ pub fn arb_fuzz_native_transfer(
         biased_valid_nonce_amount(u8::arbitrary(u)?, u128::arbitrary(u)?, from.balance)
     } else {
         // Adversarial: full range drives the rejection paths.
-        (u128::arbitrary(u)?, u128::arbitrary(u)?)
+        (signable_nonce(u128::arbitrary(u)?), u128::arbitrary(u)?)
     };
 
     Ok(
@@ -176,7 +176,7 @@ pub fn arb_fuzz_native_transfer(
             nonce,
             to.account_id,
             amount,
-            &from.private_key,
+            &from.signer,
         ),
     )
 }
@@ -188,32 +188,48 @@ pub fn arbitrary_transaction(u: &mut Unstructured<'_>) -> arbitrary::Result<LeeT
     ArbLeeTransaction::arbitrary(u).map(|w| w.0)
 }
 
+/// Generate either a correctly-signed transfer between `accounts` or a structurally
+/// plausible random transaction, with even odds.
+///
+/// For targets that assert properties of *accepted* transactions: a random transaction is
+/// practically never accepted, so on its own it would leave those assertions unexercised.
+pub fn arb_transfer_or_random_transaction(
+    u: &mut Unstructured<'_>,
+    accounts: &[FuzzAccount],
+) -> arbitrary::Result<LeeTransaction> {
+    if bool::arbitrary(u)? {
+        arb_fuzz_native_transfer(u, accounts)
+    } else {
+        arbitrary_transaction(u)
+    }
+}
+
 // ── proptest strategies ───────────────────────────────────────────────────────
 
 prop_compose! {
     /// Strategy: a valid native-transfer public transaction between two known accounts.
     pub fn arb_native_transfer_tx(
-        accounts: Vec<(AccountId, PrivateKey)>,
+        accounts: Vec<(AccountId, TestSigner)>,
     )(
         from_idx in 0..accounts.len(),
         to_idx   in 0..accounts.len(),
         nonce    in 0_u128..1_000_u128,
         amount   in 0_u128..10_000_u128,
     ) -> LeeTransaction {
-        let (from_id, from_key) = &accounts[from_idx];
+        let (from_id, signer) = &accounts[from_idx];
         let (to_id, _)          = &accounts[to_idx];
         common::test_utils::create_transaction_native_token_transfer(
-            *from_id, nonce, *to_id, amount, from_key,
+            *from_id, nonce, *to_id, amount, signer,
         )
     }
 }
 
-/// Return the test accounts from `testnet_initial_state` as `(AccountId, PrivateKey)` pairs.
+/// Return the test accounts from `testnet_initial_state` as `(AccountId, TestSigner)` pairs.
 #[must_use]
-pub fn test_accounts() -> Vec<(AccountId, PrivateKey)> {
+pub fn test_accounts() -> Vec<(AccountId, TestSigner)> {
     initial_pub_accounts_private_keys()
         .into_iter()
-        .map(|k| (k.account_id, k.pub_sign_key))
+        .map(|k| (k.account_id, TestSigner::from(&k.secret)))
         .collect()
 }
 
@@ -234,6 +250,7 @@ pub fn arb_hashable_block_data() -> impl Strategy<Value = HashableBlockData> {
     let accounts = test_accounts();
     proptest::collection::vec(arb_native_transfer_tx(accounts), 0..8).prop_map(|txs| {
         HashableBlockData {
+            receipts: vec![TransactionReceipt::EXEMPT; txs.len()],
             block_id: 1,
             prev_block_hash: common::HashType([0; 32]),
             timestamp: 0,
@@ -250,21 +267,18 @@ prop_compose! {
     /// These inputs are expected to be rejected; the invariant being tested is that
     /// the state is left unchanged on rejection (StateIsolationOnFailure).
     pub fn arb_invalid_account_state_tx()(
-        // Use a random 32-byte seed as a "phantom" account id not in genesis
-        phantom_id_bytes in proptest::array::uniform32(0_u8..),
+        // A random secret whose account is, with overwhelming probability, not in genesis
+        phantom_secret in proptest::array::uniform32(0_u8..),
         amount in (u128::MAX / 2)..u128::MAX,   // overflow-inducing amount
         nonce  in 0_u128..10_u128,
     ) -> LeeTransaction {
-        let phantom_id = nssa::AccountId::new(phantom_id_bytes);
-        // Attempt to sign with a key that has no matching on-chain account
-        let signing_key = nssa::PrivateKey::try_new(phantom_id_bytes)
-            .expect("phantom signing key");
+        let phantom = TestSigner::from(&PublicAccountSecret::new(phantom_secret));
         let (valid_to_id, _) = test_accounts()
             .into_iter()
             .next()
             .expect("at least one account");
         common::test_utils::create_transaction_native_token_transfer(
-            phantom_id, nonce, valid_to_id, amount, &signing_key,
+            phantom.account_id(), nonce, valid_to_id, amount, &phantom,
         )
     }
 }
@@ -304,11 +318,11 @@ pub fn arb_pathological_sequence() -> impl Strategy<Value = Vec<LeeTransaction>>
             params
                 .into_iter()
                 .map(|(from_idx, to_idx, nonce, zero_amount)| {
-                    let (from_id, from_key) = &accounts[from_idx];
+                    let (from_id, signer) = &accounts[from_idx];
                     let (to_id, _) = &accounts[to_idx];
                     let amount = if zero_amount { 0_u128 } else { u128::MAX }; // 0 or overflow
                     common::test_utils::create_transaction_native_token_transfer(
-                        *from_id, nonce, *to_id, amount, from_key,
+                        *from_id, nonce, *to_id, amount, signer,
                     )
                 })
                 .collect()

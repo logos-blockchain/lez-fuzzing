@@ -54,13 +54,17 @@ unsafe_code = "deny"
 # ── LEZ crates — expects logos-execution-zone/ to be cloned at ../logos-execution-zone ──
 # LEZ reorganised its directory layout; the package= key keeps the old dependency
 # alias so that fuzz_props source code (use nssa::...) compiles unchanged.
-nssa                  = { path = "../logos-execution-zone/lee/state_machine",      package = "lee" }
+# `test-signer` exposes `lee::test_utils` (key material + witness helpers) and is release-safe. Do NOT
+# enable `lee/test-utils`: it is a `compile_error!` in builds without debug assertions.
+nssa                  = { path = "../logos-execution-zone/lee/state_machine",      package = "lee", features = ["test-signer"] }
 nssa_core             = { path = "../logos-execution-zone/lee/state_machine/core", package = "lee_core" }
-common                = { path = "../logos-execution-zone/lez/common" }
+# Unlike `lee/test-utils`, `common/test-utils` only pulls in `lee/test-signer`.
+common                = { path = "../logos-execution-zone/lez/common", features = ["test-utils"] }
 key_protocol          = { path = "../logos-execution-zone/lee/key_protocol" }
 testnet_initial_state = { path = "../logos-execution-zone/lez/testnet_initial_state" }
-programs              = { path = "../logos-execution-zone/lez/programs" }
+programs              = { path = "../logos-execution-zone/lez/programs", default-features = false, features = ["artifacts"] }
 system_accounts       = { path = "../logos-execution-zone/lez/system_accounts" }
+system_upgrader_core  = { path = "../logos-execution-zone/lez/programs/system_upgrader/core" }
 test_program_methods  = { path = "../logos-execution-zone/test_programs", package = "test_programs" }
 
 # ── Third-party dependencies (versions mirrored from logos-execution-zone) ────
@@ -75,7 +79,7 @@ log          = "0.4.28"
 hex          = "0.4.3"
 borsh        = "1.5.7"
 rand         = { version = "0.8.5", features = ["std", "std_rng", "getrandom"] }
-risc0-zkvm   = { version = "3.0.5", features = ["std"] }
+risc0-zkvm   = { version = "3.1.0", default-features = false, features = ["std"] }
 k256         = { version = "0.13.3", features = ["ecdsa-core", "arithmetic", "expose-field", "serde", "pem"] }
 bytemuck     = "1.24.0"
 bytesize     = { version = "2.3.1", features = ["serde"] }
@@ -85,7 +89,7 @@ aes-gcm      = "0.10.3"
 bip39        = "2.2.0"
 hmac-sha512  = "1.1.7"
 itertools    = "0.14.0"
-risc0-build  = "3.0.5"
+risc0-build  = "3.0.7"
 logos-blockchain-common-http-client = { git = "https://github.com/logos-blockchain/logos-blockchain.git" }
 
 # ── cargo-mutants configuration (Plane A: mutate fuzz_props invariants) ───────

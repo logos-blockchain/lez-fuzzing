@@ -27,9 +27,9 @@
 //! For that shape the complete set of dynamic acceptance rules is small and fully modelled:
 //!
 //! * **Nonce** — the declared nonce must equal the signer's current nonce
-//!   (`validated_state_diff.rs`: `current_nonce == *nonce`).
-//! * **Sufficient balance** — the guest program does `balance.checked_sub(amount)`
-//!   (`authenticated_transfer/src/main.rs`), so `amount > sender.balance` is rejected.
+//!   (`validated_state_diff/mod.rs`: `check_nonces`).
+//! * **Sufficient balance** — the native token's handler does `balance.checked_sub(amount)`
+//!   (`core/src/native_token.rs`), so `amount > sender.balance` is rejected.
 //! * **No recipient overflow** — `balance.checked_add(amount)`. Under the generator's
 //!   `u128::MAX / 8` per-account cap this can never fire (total supply ≤ `u128::MAX`, so
 //!   `recipient + amount ≤ total ≤ u128::MAX`), but the model encodes it for completeness.
@@ -37,17 +37,17 @@
 //! Everything else that could reject a transaction is held *constant* by construction and so
 //! cannot cause the model to diverge from reality:
 //!
-//! * The signature is always valid — the account id is derived from the signing key
-//!   (`FuzzAccount`), so the signer is authorized.
-//! * Neither party is a reserved system account (faucet / bridge / clock) —
+//! * The signature is always valid — the account id is derived from the account's secret
+//!   (`FuzzAccount`), and the transfer is signed with the account's key at the declared nonce.
+//!   Keys rotate with every accepted transaction, so a schedule of accepted transfers also
+//!   checks that the stored key advances in step with the nonce.
+//! * Neither party is a reserved system account (bridge / clock / fee / ...) —
 //!   [`arbitrary_fuzz_state`] excludes those ids, so the system-account guard never trips.
-//! * The recipient is genesis-owned by the authenticated-transfer program, so it is never
-//!   re-claimed; `program_owner` is invariant.
+//! * The recipient exists since genesis, so it is always admitted as a public account.
 //! * **Self-transfers are excluded** — the recipient index is remapped to always differ from
-//!   the sender (see `resolve_recipient`). A `from == to` transfer aliases one account in the
-//!   diff and its post-balance depends on diff-merge internals we deliberately do not model;
-//!   excluding it keeps the oracle sound. Self-transfers remain covered by
-//!   `fuzz_multi_block_state_sequence` / `arb_fuzz_native_transfer`.
+//!   the sender (see `resolve_recipient`), which keeps the model to plain two-party
+//!   arithmetic. Self-transfers remain covered by `fuzz_multi_block_state_sequence` /
+//!   `arb_fuzz_native_transfer`.
 //!
 //! Because those rules are fully modelled and everything else is constant, the model's
 //! accept/reject prediction is *exact* for the transactions this target generates: a
@@ -65,7 +65,7 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use common::transaction::LeeTransaction;
-use fuzz_props::generators::arbitrary_fuzz_state;
+use fuzz_props::generators::{arbitrary_fuzz_state, signable_nonce};
 use nssa::AccountId;
 use std::collections::HashMap;
 
@@ -179,7 +179,7 @@ fn resolve_nonce(kind: &NonceKind, current: u128) -> u128 {
     match *kind {
         NonceKind::Correct => current,
         NonceKind::Off(d) => current.wrapping_add(u128::from(d).max(1)),
-        NonceKind::Raw(n) => n,
+        NonceKind::Raw(n) => signable_nonce(n),
     }
 }
 
@@ -281,7 +281,7 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
                     declared_nonce,
                     to_id,
                     amount,
-                    &from_acc.private_key,
+                    &from_acc.signer,
                 );
 
                 let prediction = model.predict(from_id, to_id, declared_nonce, amount);

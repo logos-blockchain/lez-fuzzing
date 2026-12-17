@@ -7,7 +7,8 @@
 //!    that is dropped or silently transformed by the `From` impl.
 //!
 //! 2. **Hash preimage completeness** — every header field of `HashableBlockData`
-//!    (`block_id`, `prev_block_hash`, `timestamp`) must affect the computed hash.
+//!    (`block_id`, `prev_block_hash`, `timestamp`) and the transaction receipts must affect the
+//!    computed hash.
 //!    Verified by single-field mutations: changing one field must produce a different
 //!    hash.  A hash that silently ignores a field allows an attacker to rewrite that
 //!    field without invalidating the block hash.
@@ -19,7 +20,7 @@
 //!
 
 use arbitrary::{Arbitrary, Unstructured};
-use common::block::HashableBlockData;
+use common::block::{HashableBlockData, TransactionReceipt};
 use fuzz_props::arbitrary_types::ArbHashableBlockData;
 
 fuzz_props::fuzz_entry!(|data: &[u8]| {
@@ -93,6 +94,25 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
             "INVARIANT VIOLATION [HashPreimage/timestamp]: incrementing timestamp did not \
              change the block hash (timestamp is absent from the hash preimage — the block \
              time can be rewritten without invalidating the hash)"
+        );
+    }
+
+    // ── INVARIANT 2d: receipts are included in the hash preimage ─────────────────
+    // A receipt records whether its transaction reverted and the fee it paid.  Flipping one
+    // outcome must be visible in the hash; so must a receipt appended to the block.
+    {
+        let mut m = base.clone();
+        match m.receipts.first_mut() {
+            Some(receipt) => receipt.success = !receipt.success,
+            None => m.receipts.push(TransactionReceipt::EXEMPT),
+        }
+        let hash_m = m.into_pending_block().header.hash;
+        assert_ne!(
+            hash_base,
+            hash_m,
+            "INVARIANT VIOLATION [HashPreimage/receipts]: changing the transaction receipts did \
+             not change the block hash (receipts are absent from the hash preimage — a \
+             transaction's outcome or fee can be rewritten without invalidating the hash)"
         );
     }
 

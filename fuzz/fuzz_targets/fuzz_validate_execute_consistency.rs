@@ -8,8 +8,10 @@
 //!
 //! 2. **Diff accuracy (bidirectional)** — when both succeed:
 //!    - every account change recorded in the `ValidatedStateDiff` returned by
-//!      `validate_on_state` must exactly match the post-execution state, AND
-//!    - every account changed by `execute_check_on_state` must appear in the diff;
+//!      `validate_on_state` must exactly match the post-execution state, once the signers'
+//!      nonce advances and key rotations are added (applying a diff performs those itself),
+//!      AND
+//!    - every other account change made by `execute_check_on_state` must appear in the diff;
 //!      a silent state-widening bug (execute touches an extra account not declared
 //!      in the diff) is caught by the reverse check.
 //!
@@ -24,16 +26,19 @@
 //! with specific account shapes such as zero balance or `u128::MAX` — are
 //! reachable by the fuzzer.
 
-use arbitrary::{Arbitrary, Unstructured};
-use fuzz_props::arbitrary_types::ArbLeeTransaction;
-use fuzz_props::generators::{arbitrary_fuzz_state, signer_account_ids};
-use fuzz_props::invariants::{NonceSnapshot, assert_nonce_increment_correctness};
+use arbitrary::Unstructured;
+use fuzz_props::generators::{
+    arb_transfer_or_random_transaction, arbitrary_fuzz_state, signer_account_ids,
+};
+use fuzz_props::invariants::{
+    NonceSnapshot, assert_nonce_increment_correctness, signer_next_keys, with_signer_update,
+};
 
 fuzz_props::fuzz_entry!(|data: &[u8]| {
     let mut u = Unstructured::new(data);
 
     // Generate a fuzz-driven initial state.  The state shape — account IDs,
-    // balances, and the private keys needed to sign transactions against it —
+    // balances, and the secrets needed to sign transactions against it —
     // is fully controlled by the fuzzer, exposing state-dependent bugs that
     // the fixed testnet genesis would never reach.
     let fuzz_accs = match arbitrary_fuzz_state(&mut u) {
@@ -46,9 +51,8 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
         .collect();
 
     // Generate the transaction from the remaining fuzz bytes.
-    let tx = match ArbLeeTransaction::arbitrary(&mut u) {
-        Ok(w) => w.0,
-        Err(_) => return,
+    let Ok(tx) = arb_transfer_or_random_transaction(&mut u, &fuzz_accs) else {
+        return;
     };
 
     // Stateless gate — skip structurally malformed transactions.
@@ -76,12 +80,13 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     match (validate_result, execute_result) {
         (Ok(diff), Ok(applied_tx)) => {
             let public_diff = diff.public_diff();
+            let next_keys = signer_next_keys(&applied_tx);
 
             // INVARIANT 2a (forward): every account in the diff matches the post-execute state.
             for (account_id, expected_account) in public_diff {
                 let actual = exec_state.get_account_by_id(*account_id);
                 assert_eq!(
-                    *expected_account,
+                    with_signer_update(expected_account.clone(), *account_id, &next_keys),
                     actual,
                     "INVARIANT VIOLATION: validate diff and execute state disagree \
                      for account {:?}",
@@ -94,8 +99,11 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
             // execute modifies accounts that validate_on_state did not declare — would
             // pass the forward check above but is caught here.
             //
-            // We check a superset of accounts: genesis accounts PLUS any account the
-            // diff explicitly declares.  This covers the common case of both mutations
+            // A signer's nonce and key always change, so a signer absent from the diff must
+            // differ by exactly that.
+            //
+            // We check a superset of accounts: genesis accounts PLUS any signer and any
+            // account the diff explicitly declares.  This covers the common case of both mutations
             // to existing accounts and accounts the diff itself declares as new.
             //
             // Known limitation: if execute_check_on_state creates a brand-new account
@@ -104,11 +112,10 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
             // accounts in exec_state, which V03State does not currently expose.
             let mut all_checked_ids: std::collections::HashSet<nssa::AccountId> =
                 init_accs.iter().map(|&(id, _)| id).collect();
-            for acc_id in public_diff.keys() {
-                all_checked_ids.insert(*acc_id);
-            }
+            all_checked_ids.extend(public_diff.keys().chain(next_keys.keys()));
             for acc_id in all_checked_ids {
-                let before = state.get_account_by_id(acc_id);
+                let before =
+                    with_signer_update(state.get_account_by_id(acc_id), acc_id, &next_keys);
                 let after = exec_state.get_account_by_id(acc_id);
                 if before != after {
                     assert!(

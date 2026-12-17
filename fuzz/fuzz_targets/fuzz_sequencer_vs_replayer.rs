@@ -24,8 +24,8 @@
 //!
 //! 1. **SequencerReplayerEquivalence** — for every known account (genesis ∪
 //!    accounts declared in any accepted transaction's diff), the sequencer state
-//!    and the replayer state must agree on balance, nonce, data, and
-//!    program_owner after applying the full block.
+//!    and the replayer state must agree on balance, nonce and data (every actor state,
+//!    signing keys included) after applying the full block.
 //!
 //! 2. **ReplayerAcceptsAllSequencerTxs** — every transaction accepted by the
 //!    sequencer (`validate_on_state` returned `Ok`) must also be accepted by the
@@ -41,14 +41,16 @@ use std::collections::HashSet;
 
 use arbitrary::{Arbitrary, Unstructured};
 use common::transaction::{LeeTransaction, clock_invocation};
-use fuzz_props::generators::{arb_fuzz_native_transfer, arbitrary_fuzz_state, arbitrary_transaction};
+use fuzz_props::generators::{
+    arb_fuzz_native_transfer, arbitrary_fuzz_state, arbitrary_transaction, signer_account_ids,
+};
 
 fuzz_props::fuzz_entry!(|data: &[u8]| {
     let mut u = Unstructured::new(data);
 
     // The clock invocation is the only step here that executes a guest program, which
     // costs far more than everything else in this target combined.  Its outcome depends
-    // only on (block_id, timestamp) — user transactions cannot modify the clock accounts —
+    // only on (block_id, timestamp) — user transactions cannot modify the clock account —
     // so it is exercised on a fuzz-chosen fraction of inputs (about 1 in 8) rather than on
     // every one, leaving the bulk of the executions for the transaction-equivalence check.
     // The selector is the first input byte so the fuzzer can reach both modes immediately.
@@ -125,9 +127,16 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
         for acc_id in diff.public_diff().keys().copied() {
             touched_ids.insert(acc_id);
         }
+        // Signers are not part of the diff: applying it advances their nonces and keys.
+        touched_ids.extend(signer_account_ids(&tx));
 
         // Sequencer: apply_state_diff consumes the diff and mutates seq_state.
-        drop(seq_state.apply_state_diff(diff));
+        if let Err(e) = seq_state.apply_state_diff(diff) {
+            panic!(
+                "INVARIANT VIOLATION [ValidatedDiffApplies]: a diff just validated against \
+                 this very state was refused by apply_state_diff: {e:?}"
+            );
+        }
 
         // Save the accepted transaction for the replayer phase.
         accepted_txs.push(tx);
@@ -178,8 +187,8 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
 
     // Replayer: apply the same clock invocation (INVARIANT 3).
     if run_clock {
-        // Include the clock accounts in the equivalence comparison below.
-        touched_ids.extend(system_accounts::clock_account_ids());
+        // Include the clock account in the equivalence comparison below.
+        touched_ids.insert(system_accounts::clock_account_id());
         rep_state
             .transition_from_public_transaction(&clock_tx, block_id, timestamp)
             .unwrap_or_else(|e| {
