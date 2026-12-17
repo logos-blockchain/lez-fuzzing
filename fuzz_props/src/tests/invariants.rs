@@ -3,7 +3,7 @@ use crate::invariants::{
     BalanceConservation, BalanceSnapshot, FailedTxNonceStability, InvariantCtx, NonceSnapshot,
     ProtocolInvariant, StateIsolationOnFailure, assert_invariants,
     assert_nonce_increment_correctness, assert_replay_rejection, assert_tx_execution_invariants,
-    native_balance,
+    native_balance, signer_next_keys, with_signer_update,
 };
 use common::transaction::LeeTransaction;
 use nssa::V03State;
@@ -238,7 +238,7 @@ fn state_isolation_check_detects_balance_change_on_failure() {
 #[test]
 fn assert_replay_rejection_panics_when_replay_not_rejected() {
     let accounts = test_accounts();
-    let (from_id, from_key) = &accounts[0];
+    let (from_id, signer) = &accounts[0];
     let (to_id, _) = &accounts[1];
 
     let genesis: Vec<(nssa::AccountId, u128)> = accounts
@@ -247,7 +247,7 @@ fn assert_replay_rejection_panics_when_replay_not_rejected() {
         .collect();
 
     let tx = common::test_utils::create_transaction_native_token_transfer(
-        *from_id, 0, *to_id, 100, from_key,
+        *from_id, 0, *to_id, 100, signer,
     );
     let validated = tx
         .transaction_stateless_check()
@@ -304,11 +304,11 @@ fn assert_tx_execution_invariants_is_not_noop() {
     );
 }
 
-/// `native_balance` must read the balance genesis stored in the account's native-token
-/// shard, and report zero for an account that holds none. A stubbed constant would make
+/// `native_balance` must read the balance genesis stored in the state of the account's
+/// native-token actor, and report zero for an account that holds none. A stubbed constant would make
 /// every balance snapshot (and so every conservation / isolation check) vacuous.
 #[test]
-fn native_balance_reads_the_native_token_shard() {
+fn native_balance_reads_the_native_token_actor_state() {
     let funded = nssa::AccountId::new([0x51_u8; 32]);
     let also_funded = nssa::AccountId::new([0x52_u8; 32]);
     let absent = nssa::AccountId::new([0x53_u8; 32]);
@@ -319,6 +319,45 @@ fn native_balance_reads_the_native_token_shard() {
     assert_eq!(
         native_balance(&state, absent),
         0,
-        "an account with no native-token shard has a zero balance"
+        "an account with no native-token actor state has a zero balance"
+    );
+}
+
+/// A signer's account after an accepted transaction is the diff's account plus exactly the
+/// update `with_signer_update` models; every other account is the diff's account as is.
+#[test]
+fn with_signer_update_completes_the_validated_diff() {
+    let accounts = test_accounts();
+    let (from_id, signer) = &accounts[0];
+    let (to_id, _) = &accounts[1];
+    let state = crate::genesis::genesis_state(&[(*from_id, 1_000), (*to_id, 0)], vec![]);
+    let tx = common::test_utils::create_transaction_native_token_transfer(
+        *from_id, 0, *to_id, 100, signer,
+    );
+    let next_keys = signer_next_keys(&tx);
+    assert_eq!(
+        next_keys,
+        std::collections::BTreeMap::from([(*from_id, signer.key_state(Nonce(1)))])
+    );
+
+    let diff = tx
+        .validate_on_state(&state, 1, 0)
+        .expect("test setup: the transfer must validate");
+    let public_diff = diff.public_diff().clone();
+    let mut after = state;
+    after
+        .apply_state_diff(diff)
+        .expect("test setup: the diff must apply");
+
+    for id in [*from_id, *to_id] {
+        assert_eq!(
+            with_signer_update(public_diff[&id].clone(), id, &next_keys),
+            after.get_account_by_id(id)
+        );
+    }
+    assert_ne!(
+        public_diff[from_id],
+        after.get_account_by_id(*from_id),
+        "the diff alone must lack the signer's update"
     );
 }

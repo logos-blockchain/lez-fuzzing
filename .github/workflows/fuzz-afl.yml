@@ -294,23 +294,30 @@ jobs:
           BINARY="fuzz/target/release/${TARGET}"
           PROFRAW_DIR="cov-work/profraw"
           mkdir -p "$PROFRAW_DIR"
+          shopt -s nullglob
+          # Checked-in libFuzzer and AFL corpora, then AFL++ queue entries from today's smoke run
+          inputs=(
+            "corpus/libfuzz/${TARGET}"/*
+            "corpus/afl/${TARGET}"/*
+            "afl-output/${TARGET}"/*/queue/id:*
+          )
           idx=0
-          run_input() {
-            LLVM_PROFILE_FILE="${PROFRAW_DIR}/${TARGET}_${idx}.profraw" \
-              "$BINARY" "$1" 2>/dev/null || true
+          replay() {
             idx=$((idx + 1))
+            LLVM_PROFILE_FILE="${PROFRAW_DIR}/${TARGET}_${idx}.profraw" "$BINARY" "$@" 2>/dev/null
           }
-          # Checked-in libFuzzer corpus
-          for f in corpus/libfuzz/${TARGET}/*; do [ -f "$f" ] && run_input "$f"; done
-          # Checked-in AFL corpus
-          for f in corpus/afl/${TARGET}/*; do [ -f "$f" ] && run_input "$f"; done
-          # AFL++ queue entries from today's smoke run
-          for instance_dir in afl-output/${TARGET}/*/; do
-            QUEUE="${instance_dir}queue"
-            [ -d "$QUEUE" ] || continue
-            for f in "$QUEUE"/id:*; do [ -f "$f" ] && run_input "$f"; done
+          # Many targets build a genesis state at startup, which takes about a second: replay
+          # inputs in batches so that each process does it once. A crash loses the coverage of
+          # its whole batch, so replay the inputs of a failed batch one by one.
+          BATCH=200
+          for ((i = 0; i < ${#inputs[@]}; i += BATCH)); do
+            batch=("${inputs[@]:i:BATCH}")
+            if ! replay "${batch[@]}"; then
+              echo "Batch at input ${i} failed — replaying its inputs one by one"
+              for f in "${batch[@]}"; do replay "$f" || true; done
+            fi
           done
-          echo "Inputs processed for ${TARGET}: ${idx}"
+          echo "Inputs processed for ${TARGET}: ${#inputs[@]}"
 
       - name: Merge profraw into a per-target profdata and stage the binary
         run: |

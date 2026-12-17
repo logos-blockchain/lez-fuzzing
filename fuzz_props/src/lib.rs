@@ -87,6 +87,10 @@ macro_rules! fuzz_entry {
 
         #[cfg(feature = "fuzzer-afl")]
         fn main() {
+            // AFL++ forks its processes from inside `fuzz!`. Build the genesis state before
+            // that: otherwise the first input of every process pays for it, which exceeds
+            // AFL++'s default timeout of one second.
+            ::std::sync::LazyLock::force(&$crate::genesis::SYSTEM_STATE);
             ::afl::fuzz!(|$data: &[u8]| $body);
         }
     };

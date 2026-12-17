@@ -32,6 +32,7 @@ testnet_initial_state = { workspace = true }
 # which LEZ moved out of the state machine into these crates.
 programs        = { workspace = true }
 system_accounts = { workspace = true }
+system_upgrader_core = { workspace = true }
 
 [dev-dependencies]
 proptest = "1.4"

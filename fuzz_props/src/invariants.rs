@@ -1,15 +1,22 @@
+use std::collections::BTreeMap;
+
 use common::transaction::LeeTransaction;
-use nssa::V03State;
-use nssa_core::account::Nonce;
+use nssa::{Account, AccountId, V03State};
+use nssa_core::{
+    account::Nonce,
+    signing_key::{SigningKeyState, signature_program_id},
+};
+
+use crate::generators::signer_account_ids;
 
 /// Native-token balance of `account_id` in `state`.
 ///
-/// LEZ stores the native balance in the account's native-token shard rather than in a
-/// dedicated field; an absent shard reads as zero.
+/// LEZ stores the native balance in the state of the account's native-token actor rather than
+/// in a dedicated field; an absent state reads as zero.
 ///
 /// # Panics
 ///
-/// Panics if the shard does not decode as a balance — the protocol only ever writes
+/// Panics if the actor state does not decode as a balance — the protocol only ever writes
 /// well-formed balances there, so a malformed one is itself a violation.
 #[must_use]
 pub fn native_balance(state: &V03State, account_id: nssa::AccountId) -> u128 {
@@ -17,7 +24,43 @@ pub fn native_balance(state: &V03State, account_id: nssa::AccountId) -> u128 {
         .get_account_by_id(account_id)
         .data
         .native_balance()
-        .expect("INVARIANT VIOLATION [NativeBalanceEncoding]: native-token shard does not decode")
+        .expect(
+            "INVARIANT VIOLATION [NativeBalanceEncoding]: native-token actor state does not decode",
+        )
+}
+
+/// The key each signer of `tx` rotates to, as its witness entries declare.
+#[must_use]
+pub fn signer_next_keys(tx: &LeeTransaction) -> BTreeMap<AccountId, SigningKeyState> {
+    let entries = match tx {
+        LeeTransaction::Public(tx) => tx.witness_set().entries(),
+        LeeTransaction::PrivacyPreserving(tx) => tx.witness_set().entries(),
+    };
+    signer_account_ids(tx)
+        .into_iter()
+        .zip(entries.iter().map(|entry| entry.next))
+        .collect()
+}
+
+/// `account` as applying an accepted transaction leaves it, given its state after the
+/// transaction's *execution*.
+///
+/// Every signer's nonce advances by one and its stored signing key becomes its next key.
+/// `apply_state_diff` does both itself: neither shows in `ValidatedStateDiff::public_diff`.
+/// `next_keys` comes from [`signer_next_keys`]; the account of a non-signer is unchanged.
+#[must_use]
+pub fn with_signer_update(
+    mut account: Account,
+    account_id: AccountId,
+    next_keys: &BTreeMap<AccountId, SigningKeyState>,
+) -> Account {
+    if let Some(next) = next_keys.get(&account_id) {
+        account.nonce.public_account_nonce_increment();
+        account
+            .data
+            .set_actor_state(signature_program_id(), next.encode());
+    }
+    account
 }
 
 /// Snapshot of public account balances used for conservation checks.
@@ -231,7 +274,7 @@ pub struct ReplayRejection;
 ///
 /// Every fuzz target that performs state transitions **must** call the standalone
 /// [`assert_nonce_increment_correctness`] function after each successful execution,
-/// passing signer IDs derived from the transaction's witness set:
+/// passing the signer IDs its message names:
 ///
 /// ```rust,ignore
 /// if let Ok(applied_tx) = result {
@@ -285,34 +328,25 @@ pub fn assert_replay_rejection(
 /// successfully applied transaction.
 ///
 /// Call this immediately after `apply_state_diff` (or `execute_check_on_state`) succeeds,
-/// passing the signer IDs derived from the transaction's witness set, the [`NonceSnapshot`]
+/// passing the signer IDs its message names, the [`NonceSnapshot`]
 /// captured **before** execution, and the post-execution state.
 ///
-/// For a `LeeTransaction::Public(tx)`, derive signer IDs as:
-///
-/// ```rust,ignore
-/// let signer_ids: Vec<nssa::AccountId> = tx
-///     .witness_set()
-///     .signatures_and_public_keys()
-///     .iter()
-///     .map(|(_, pk)| nssa::AccountId::from(pk))
-///     .collect();
-/// ```
+/// Derive signer IDs with [`signer_account_ids`], which reads them from the message's nonces.
 ///
 /// # Why a standalone function?
 ///
-/// `apply_state_diff` consumes the `ValidatedStateDiff`, whose `signer_account_ids` field
-/// is private to the `nssa` crate.  The caller must therefore derive signer IDs from the
-/// transaction's witness set before consuming the diff, and thread them into this helper.
+/// `apply_state_diff` consumes the `ValidatedStateDiff`, whose signers are private to
+/// the `nssa` crate.  The caller must therefore derive signer IDs from the transaction
+/// before consuming the diff, and thread them into this helper.
 ///
 /// # Example
 ///
 /// ```rust,ignore
-/// let signer_ids = /* derived from tx.witness_set() */;
+/// let signer_ids = signer_account_ids(&tx);
 /// let nonces_before = NonceSnapshot(
 ///     signer_ids.iter().map(|&id| (id, state.get_account_by_id(id).nonce)).collect(),
 /// );
-/// state.apply_state_diff(diff);
+/// state.apply_state_diff(diff)?;
 /// assert_nonce_increment_correctness(&signer_ids, &nonces_before, &state);
 /// ```
 pub fn assert_nonce_increment_correctness(
@@ -414,21 +448,7 @@ pub fn assert_tx_execution_invariants<E>(
 
     // ── Two success-only invariants ───────────────────────────────────────────
     if let Ok(applied_tx) = execution_result {
-        // Derive signer IDs from the witness set.
-        let signer_ids: Vec<nssa::AccountId> = match &applied_tx {
-            LeeTransaction::Public(pt) => pt
-                .witness_set()
-                .signatures_and_public_keys()
-                .iter()
-                .map(|(_, pk)| nssa::AccountId::from(pk))
-                .collect(),
-            LeeTransaction::PrivacyPreserving(pt) => pt
-                .witness_set()
-                .signatures_and_public_keys()
-                .iter()
-                .map(|(_, pk)| nssa::AccountId::from(pk))
-                .collect(),
-        };
+        let signer_ids = signer_account_ids(&applied_tx);
         assert_nonce_increment_correctness(&signer_ids, &nonces_for_nonce_check, state_after);
         let (next_block_id, next_timestamp) = replay_context;
         assert_replay_rejection(applied_tx, state_after, next_block_id, next_timestamp);

@@ -10,7 +10,8 @@
 //!
 //! 2. **Reverse completeness (under-reporting)** — every account declared in
 //!    `tx.affected_public_account_ids()` that `execute_check_on_state` actually
-//!    modifies must appear in the diff.  A diff that silently omits a balance
+//!    modifies must appear in the diff, except for the nonce advance and key rotation of a
+//!    signer, which applying the diff performs itself.  A diff that silently omits a balance
 //!    change passes invariant 1 but leaves callers with a stale view of the state,
 //!    potentially enabling double-spend and consistency bugs.
 //!
@@ -18,10 +19,10 @@
 //! testnet genesis) so that state-dependent diff bugs — those triggered only by
 //! specific account shapes such as zero balance or `u128::MAX` — are reachable.
 
-use arbitrary::{Arbitrary, Unstructured};
+use arbitrary::Unstructured;
 use common::transaction::LeeTransaction;
-use fuzz_props::arbitrary_types::ArbPublicTransaction;
-use fuzz_props::generators::arbitrary_fuzz_state;
+use fuzz_props::generators::{arb_transfer_or_random_transaction, arbitrary_fuzz_state};
+use fuzz_props::invariants::{signer_next_keys, with_signer_update};
 use nssa::ValidatedStateDiff;
 
 fuzz_props::fuzz_entry!(|data: &[u8]| {
@@ -39,9 +40,10 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
     let state = fuzz_props::genesis::genesis_state(&init_accs, vec![]);
 
     // Generate the public transaction from remaining fuzz bytes.
-    let pub_tx = match ArbPublicTransaction::arbitrary(&mut u) {
-        Ok(w) => w.0,
-        Err(_) => return,
+    let Ok(LeeTransaction::Public(pub_tx)) =
+        arb_transfer_or_random_transaction(&mut u, &fuzz_accs)
+    else {
+        return;
     };
 
     // Collect the set of accounts the transaction declares it will touch.
@@ -78,10 +80,12 @@ fuzz_props::fuzz_entry!(|data: &[u8]| {
             let mut exec_state = state.clone();
             // `pub_tx` is moved here; it is no longer borrowed after this point.
             let tx_for_exec = LeeTransaction::Public(pub_tx);
+            let next_keys = signer_next_keys(&tx_for_exec);
             if let Ok(checked_tx) = tx_for_exec.transaction_stateless_check() {
                 if checked_tx.execute_check_on_state(&mut exec_state, 1, 0).is_ok() {
                     for acc_id in &affected {
-                        let before = state.get_account_by_id(*acc_id);
+                        let before =
+                            with_signer_update(state.get_account_by_id(*acc_id), *acc_id, &next_keys);
                         let after = exec_state.get_account_by_id(*acc_id);
                         if before != after {
                             assert!(

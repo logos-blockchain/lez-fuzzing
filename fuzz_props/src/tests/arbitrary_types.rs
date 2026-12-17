@@ -8,11 +8,10 @@
 //! of buffer size.  This makes count-based tests the most reliable mutation detectors.
 //!
 //! For types that expose their length through public APIs we check the count directly.
-//! For `ArbPubTxMessage`, whose inner [`nssa::public_transaction::Message`] is opaque,
-//! we use the borsh-serialised size of a wrapping [`LeeTransaction::Public`] as a proxy.
 
 use crate::arbitrary_types::{
-    ArbHashableBlockData, ArbLeeTransaction, ArbPubTxMessage, ArbPublicTransaction, ArbWitnessSet,
+    ArbHashableBlockData, ArbLeeTransaction, ArbPubTxMessage, ArbPublicTransaction,
+    ArbSignableMessage, ArbWitnessSet,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use common::transaction::LeeTransaction;
@@ -29,7 +28,8 @@ fn arb_lee_transaction_zero_byte_selects_public() {
     );
 }
 
-/// Generates `ArbHashableBlockData` from all-255 bytes and asserts `transactions.len() <= 7`.
+/// Generates `ArbHashableBlockData` from all-255 bytes and asserts `transactions.len() <= 7`,
+/// with one receipt per transaction.
 #[test]
 fn arb_hashable_block_data_tx_count_bounded() {
     let buf = vec![255_u8; 50_000];
@@ -39,87 +39,113 @@ fn arb_hashable_block_data_tx_count_bounded() {
     assert!(
         arb.0.transactions.len() <= 7,
         "expected at most 7 transactions (% 8), got {} \
-         (mutation: % replaced by / or + on line 248 of arbitrary_types.rs)",
+         (mutation: % replaced by / or +)",
         arb.0.transactions.len()
     );
+    assert_eq!(arb.0.receipts.len(), arb.0.transactions.len());
 }
 
-/// Generates `ArbWitnessSet` from all-255 bytes and asserts pair count <= 3.
+/// Generates `ArbWitnessSet` from all-255 bytes and asserts entry count <= 3.
 #[test]
-fn arb_witness_set_pair_count_bounded() {
+fn arb_witness_set_entry_count_bounded() {
     let buf = vec![255_u8; 50_000];
     let mut u = Unstructured::new(&buf);
     let arb = ArbWitnessSet::arbitrary(&mut u)
         .expect("ArbWitnessSet::arbitrary should succeed with a large all-255 buffer");
-    let pair_count = arb.0.signatures_and_public_keys().len();
+    let entry_count = arb.0.entries().len();
     assert!(
-        pair_count <= 3,
-        "expected at most 3 witness pairs (% 4), got {pair_count} \
-         (mutation: % replaced by / or + on line 173 of arbitrary_types.rs)"
+        entry_count <= 3,
+        "expected at most 3 witness entries (% 4), got {entry_count} \
+         (mutation: % replaced by / or +)"
     );
 }
 
-/// Checks the borsh-encoded size of a `LeeTransaction::Public` wrapping an
-/// `ArbPubTxMessage` generated from a buffer where the len-selector byte = 255.
+/// The declared-actor and nonce counts are both the selector byte `% 8`.
 #[test]
-fn arb_pub_tx_message_account_count_bounded_via_borsh() {
-    // Bytes 0-31: zeros for program_id ([u32; 8] via fill_buffer reads 32 bytes).
-    // Byte 32: 255 — this is the len-selector byte.  255 % 8 = 7 (correct) vs 255 / 8 = 31 (mutant).
-    // Bytes 33+: zeros so Vec<u32> (instruction_data) produces 0 elements (last byte = 0).
-    let mut buf = vec![0_u8; 2000];
-    buf[32] = 255;
+fn arb_pub_tx_message_actor_count_uses_modulo_8() {
+    // Bytes 0-63: the root actor (an account id and a program id).
+    // Byte 64: the len-selector byte.  255 % 8 = 7 (correct) vs 255 / 8 = 31 (mutant).
+    // The rest varies every few bytes, so the actor and nonce maps collapse no entries.
+    let mut buf: Vec<u8> = (0_u8..=255)
+        .flat_map(|byte| std::iter::repeat_n(byte, 16))
+        .collect();
+    buf[64] = 255;
 
-    let mut u = Unstructured::new(&buf);
-    let msg =
-        ArbPubTxMessage::arbitrary(&mut u).expect("ArbPubTxMessage::arbitrary should succeed");
+    let msg = ArbPubTxMessage::arbitrary(&mut Unstructured::new(&buf))
+        .expect("ArbPubTxMessage::arbitrary should succeed")
+        .0;
+    assert_eq!(msg.public_context.actors.len(), 7);
+    assert_eq!(msg.nonces.len(), 7);
+}
 
-    // Wrap in a real PublicTransaction to enable borsh serialisation.
-    let mut u_witness = Unstructured::new(&[0_u8; 10]);
-    let witness = ArbWitnessSet::arbitrary(&mut u_witness)
-        .expect("ArbWitnessSet::arbitrary should succeed with zero bytes (n=0)");
+/// An all-zero buffer selects no declared actors and no nonces (`0 % 8 = 0`; `+ 8` gives 8).
+#[test]
+fn arb_pub_tx_message_is_empty_with_zero_selector() {
+    let msg = ArbPubTxMessage::arbitrary(&mut Unstructured::new(&[0_u8; 500]))
+        .expect("ArbPubTxMessage::arbitrary should succeed")
+        .0;
+    assert!(msg.public_context.actors.is_empty());
+    assert!(msg.nonces.is_empty());
+    assert!(msg.fee.is_none(), "a false draw declares no fee");
+}
 
-    let tx = LeeTransaction::Public(nssa::public_transaction::PublicTransaction::new(
-        msg.0, witness.0,
-    ));
-    let borsh_bytes = borsh::to_vec(&tx).expect("borsh serialization should succeed");
+/// One signer at a drawn nonce, with the extra actors counted by a selector byte `% 4`.
+#[test]
+fn arb_signable_message_bounds_the_nonce_and_the_extra_actors() {
+    let mut buf = vec![1_u8]; // one signer
+    buf.extend([7_u8; 32]); // its secret
+    buf.push(0); // a drawn nonce instead of zero
+    buf.extend([0xFF_u8; 16]);
+    buf.extend([1_u8; 64]); // the root actor
+    buf.extend([2_u8; 32]); // the program of the signer's actor
+    buf.push(7); // 7 % 4 = 3 extra actors (`/` gives 1, `+` gives 11)
+    // Distinct bytes, so that no two extra actors collapse into one.
+    buf.extend((3_u8..=255).flat_map(|byte| std::iter::repeat_n(byte, 16)));
 
-    // With 7 accounts the message borsh-encodes to ~380 bytes; the whole transaction to ~400 bytes.
-    // With 31 accounts the message encodes to ~1540 bytes.
-    // Using 800 as a conservative threshold clearly separates the two cases.
-    assert!(
-        borsh_bytes.len() < 800,
-        "borsh-encoded size {} bytes exceeds threshold: too many accounts in message \
-         (% 8 may have been replaced with / 8 or + 8 on line 144 of arbitrary_types.rs)",
-        borsh_bytes.len()
+    let signable = ArbSignableMessage::arbitrary(&mut Unstructured::new(&buf))
+        .expect("every leaf is a fill_buffer primitive");
+    assert_eq!(
+        signable
+            .message
+            .nonces
+            .values()
+            .map(|nonce| nonce.0)
+            .collect::<Vec<_>>(),
+        [u128::MAX / 2],
+        "the drawn nonce is halved, leaving room for the next key"
+    );
+    assert_eq!(
+        signable.message.public_context.actors.len(),
+        5,
+        "the root, one signer and three extra actors"
     );
 }
 
-/// Additional check: with an all-zero buffer the `ArbPubTxMessage` generates a
-/// message with 0 accounts (`0 % 8 = 0`).  This verifies the zero case.
+/// A signed [`ArbSignableMessage`] must pass the stateless checks whatever was drawn, with
+/// zero to three signers: this is what gets random transactions past the stateless gate.
 #[test]
-fn arb_pub_tx_message_zero_accounts_with_zero_selector() {
-    // All zeros: program_id = all 0, len selector byte = 0.
-    // 0 % 8 = 0 (correct), 0 + 8 = 8 (+ mutant).
-    let buf = vec![0_u8; 500];
-    let mut u = Unstructured::new(&buf);
-    let msg =
-        ArbPubTxMessage::arbitrary(&mut u).expect("ArbPubTxMessage::arbitrary should succeed");
-
-    let mut u_witness = Unstructured::new(&[0_u8; 10]);
-    let witness = ArbWitnessSet::arbitrary(&mut u_witness).expect("witness should succeed");
-
-    let tx = LeeTransaction::Public(nssa::public_transaction::PublicTransaction::new(
-        msg.0, witness.0,
-    ));
-    let borsh_bytes = borsh::to_vec(&tx).expect("borsh serialization should succeed");
-
-    // With 0 accounts borsh size is minimal (~50 bytes for empty message + envelope).
-    // With 8 accounts (+ mutant) borsh size > 400 bytes.
-    assert!(
-        borsh_bytes.len() < 300,
-        "borsh-encoded size {} bytes too large for zero-account message \
-         (% 8 may have been replaced with + 8 on line 144 of arbitrary_types.rs)",
-        borsh_bytes.len()
+fn arb_signable_message_passes_the_stateless_check() {
+    let mut signer_counts = std::collections::BTreeSet::new();
+    for seed in 0_u8..64 {
+        let buf: Vec<u8> = (0_u8..=255)
+            .cycle()
+            .take(2048)
+            .map(|byte| byte.wrapping_mul(31) ^ seed)
+            .collect();
+        let signable = ArbSignableMessage::arbitrary(&mut Unstructured::new(&buf))
+            .expect("every leaf is a fill_buffer primitive");
+        let witness_set = signable.sign();
+        assert_eq!(witness_set.entries().len(), signable.message.nonces.len());
+        signer_counts.insert(witness_set.entries().len());
+        let tx = nssa::PublicTransaction::new(signable.message, witness_set);
+        LeeTransaction::Public(tx)
+            .transaction_stateless_check()
+            .expect("a signed message must pass the stateless check");
+    }
+    assert_eq!(
+        signer_counts,
+        std::collections::BTreeSet::from([0, 1, 2, 3]),
+        "every signer count in 0..=3 must be reachable and none beyond"
     );
 }
 
